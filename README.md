@@ -59,3 +59,7 @@ python test_engine.py
 ```
 
 `build.ps1` also runs the plugin's own tests.
+
+## License
+
+[MIT](LICENSE)
