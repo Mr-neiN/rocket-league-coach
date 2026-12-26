@@ -1,6 +1,7 @@
 """Rocket League input coach. Double-click to run."""
 import ctypes
 import json
+import os
 import queue
 import socket
 import subprocess
@@ -15,13 +16,17 @@ import replay
 from engine import (DEFAULT_BINDINGS, FOLDERS, GREAT, INFO, MECHANICS, MISS, OK, ROLL_SIDES, TARGETS, Tracker, _roll_dir, grade,
                     advise_follow, grade_flipreset)
 
-from flights import grade_flight, guide_message, list_message, requirements, ring_message
+from flights import P, grade_flight, guide_message, list_message, requirements, ring_message
+from watch import Watcher, grade_measured, summarise
 
 HERE = Path(__file__).resolve().parent
 SETTINGS = HERE / "settings.json"
 HISTORY = HERE / "history.jsonl"  # one graded result per line
 RAW = HERE / "raw.jsonl"          # what each result was graded from, so it can be regraded
-PLUGIN_VERSION = 10     # must match HELLO in plugin/FlipCoach.cpp
+# The plugin opens the coach at this path when the game starts (plugin/launch.h).
+AUTO_OPEN = Path(os.environ.get("APPDATA", "")) / "bakkesmod" / "bakkesmod" / "data" / "flipcoach.txt"
+TITLE = "Rocket League input coach"
+PLUGIN_VERSION = 11     # must match HELLO in plugin/FlipCoach.cpp
 PLUGIN_PORT = 49731  # must match COACH_PORT in plugin/FlipCoach.cpp
 
 BG, PANEL, LINE = "#12161d", "#1b212b", "#2d3644"
@@ -35,7 +40,8 @@ FONT = "Segoe UI"
 
 def load_settings():
     s = {"bindings": dict(DEFAULT_BINDINGS), "mechanic": "speedflip", "sound": True,
-         "voice": True, "on_top": True, "dodge_deadzone": 0.5, "roll_side": "left", "last_open": {}, "ring": True}
+         "voice": True, "on_top": True, "dodge_deadzone": 0.5, "roll_side": "left", "last_open": {}, "ring": True,
+         "auto_open": True}
     try:
         saved = json.loads(SETTINGS.read_text("utf-8"))
         s["bindings"].update(saved.pop("bindings", {}))
@@ -47,6 +53,37 @@ def load_settings():
     if s["roll_side"] not in ROLL_SIDES:
         s["roll_side"] = "left"
     return s
+
+
+def save_auto_open(on):
+    """Tells the plugin where to find this coach, or that it shouldn't open it."""
+    try:
+        if on:
+            AUTO_OPEN.write_text(str(HERE / "coach.pyw"), "utf-8")
+        else:
+            AUTO_OPEN.unlink(missing_ok=True)
+    except OSError:
+        pass  # BakkesMod isn't installed
+
+
+def already_open():
+    """True if another coach holds the plugin's port. Brings its window to the front."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        try:
+            sock.bind(("127.0.0.1", PLUGIN_PORT))
+            return False
+        except OSError:
+            pass
+    user32 = ctypes.windll.user32
+    user32.FindWindowW.restype = ctypes.c_void_p
+    window = user32.FindWindowW(None, TITLE)
+    if not window:
+        return False  # something else has the port; the controller mechanics still work
+    window = ctypes.c_void_p(window)
+    if user32.IsIconic(window):
+        user32.ShowWindow(window, 9)  # restore
+    user32.SetForegroundWindow(window)
+    return True
 
 
 def load_history():
@@ -141,6 +178,7 @@ class App:
         self.plugin_sock = self.plugin_address = None
         self.plugin_old = False
         self.plugin_v = 0
+        self.watcher = Watcher()
         self.last = None
         self.rebinding = None
         self.dialog = None
@@ -195,7 +233,7 @@ class App:
 
     def _build(self):
         root, px = self.root, self.px
-        root.title("Rocket League input coach")
+        root.title(TITLE)
         root.configure(bg=BG)
         root.geometry(f"{px(590)}x{px(735)}")
         root.minsize(px(580), px(700))
@@ -301,7 +339,8 @@ class App:
     # --- content -------------------------------------------------------------
     def open_folder(self, name):
         inside = [k for k, m in MECHANICS.items() if m["folder"] == name]
-        self.show_mechanic(self.s["last_open"].get(name, inside[0]))
+        last = self.s["last_open"].get(name)
+        self.show_mechanic(last if last in inside else inside[0])  # mechanics can move between folders
 
     def show_mechanic(self, key):
         self.s["mechanic"] = key
@@ -327,13 +366,22 @@ class App:
         else:
             self.sides.pack(side="bottom", fill="x", pady=(self.px(10), 0), before=self.trend_box)
         self.show_steps()
+        self.show_summary()
         self.draw_trend()
+
+    def show_summary(self):
+        """For things graded in the background: how the last 20 went, instead of just the latest."""
+        rows = self.history[self.s["mechanic"]][-20:]
+        if rows and MECHANICS[self.s["mechanic"]].get("passive"):
+            self.show_score(summarise(self.s["mechanic"], [replay.rebuild(row, self.raw) for row in rows]))
 
     def show_prompt(self):
         text = "Try one in free play."
         if MECHANICS[self.s["mechanic"]]["source"] != "controller":
             text = ("Plugin connected. Try one in free play." if self.plugin_on
                     else "Waiting for the BakkesMod plugin.")
+            if self.plugin_on and MECHANICS[self.s["mechanic"]].get("passive"):
+                text = "Just play in free play. This is graded in the background."
             if self.plugin_on and self.plugin_old:
                 text = "The game is running an old plugin. Restart Rocket League to update it."
         self.headline.config(text=text, fg=TEXT)
@@ -346,21 +394,33 @@ class App:
         self.clear_body()
         self.body.columnconfigure(0, weight=0)
         self.body.columnconfigure(1, weight=1)
-        for i, step in enumerate(MECHANICS[self.s["mechanic"]]["steps"]):
+        m = MECHANICS[self.s["mechanic"]]
+        for i, step in enumerate(m["steps"]):
             self.label(self.body, str(i + 1), 11, ACCENT, True).grid(
                 row=i, column=0, sticky="nw", padx=(0, self.px(12)), pady=self.px(6))
-            self.label(self.body, step, 11, wraplength=self.px(360)).grid(
+            self.label(self.body, self.with_buttons(step), 11, wraplength=self.px(500)).grid(
                 row=i, column=1, sticky="w", pady=self.px(6))
         needs = requirements(self.s["mechanic"])
-        if not needs:
-            return
+        rows = [(str(i), self.with_buttons(step)) for i, step in enumerate(m.get("practise", []), 1)]
+        for title, lines in (("What you need", needs), ("Practise in this order", rows)):
+            if lines:
+                self.show_box(title, lines)
+
+    def with_buttons(self, text):
+        """Fills in the player's own buttons, such as L1 for {left}."""
+        b = self.s["bindings"]
+        return text.format(jump=self.button_name(b["jump"]),
+                           left=self.button_name(b["airroll_left"]) if b["airroll_left"] else "air roll left",
+                           right=self.button_name(b["airroll_right"]) if b["airroll_right"] else "air roll right")
+
+    def show_box(self, title, lines):
         box = tk.Frame(self.body, bg=PANEL, padx=self.px(12), pady=self.px(8))
-        box.grid(row=len(MECHANICS[self.s["mechanic"]]["steps"]), column=0, columnspan=2, sticky="ew",
+        box.grid(row=self.body.grid_size()[1], column=0, columnspan=2, sticky="ew",
                  pady=(self.px(10), 0))
-        self.label(box, "For a good shot", 10, COLOR[GREAT], True).grid(row=0, column=0, columnspan=2, sticky="w")
-        for i, (what, need) in enumerate(needs, 1):
+        self.label(box, title, 10, COLOR[GREAT], True).grid(row=0, column=0, columnspan=2, sticky="w")
+        for i, (what, need) in enumerate(lines, 1):
             self.label(box, what, 9, DIM).grid(row=i, column=0, sticky="nw", padx=(0, self.px(14)))
-            self.label(box, need, 9).grid(row=i, column=1, sticky="w")
+            self.label(box, need, 9, wraplength=self.px(360 if len(what) > 1 else 480)).grid(row=i, column=1, sticky="w")
 
     def show_result(self, r):
         px = self.px
@@ -528,8 +588,10 @@ class App:
 
     def set_plugin(self, on):
         self.plugin_on = on
-        if MECHANICS[self.s["mechanic"]]["source"] != "controller" and self.last is None and self.view is None:
-            self.show_prompt()
+        m = MECHANICS[self.s["mechanic"]]
+        if m["source"] != "controller" and self.last is None and self.view is None:
+            if not (m.get("passive") and self.history[self.s["mechanic"]]):  # leave the summary up
+                self.show_prompt()
 
     def on_plugin(self, e):
         self.plugin_seen = time.monotonic()
@@ -540,6 +602,9 @@ class App:
                 self.plugin_old = old
                 self.set_plugin(True)
             self.send_guides()
+        if e["type"] == "frame":
+            self.on_frame(P(*e["point"]))
+            return
         if e["type"] not in ("hello", "flight"):
             self.raw.append({"time": round(time.time()), "source": "plugin", "event": e})
             append(RAW, self.raw[-1])
@@ -567,13 +632,31 @@ class App:
             if self.s["voice"]:
                 self.voice.say(tip)
 
-    def record(self, r):
+    def on_frame(self, point):
+        """One moment of play. Background mechanics count on every tab, the rest only on their own."""
+        for mechanic, measured in self.watcher.feed(point):
+            is_open = mechanic == self.s["mechanic"]
+            if MECHANICS[mechanic].get("passive"):
+                self.save_result(grade_measured(mechanic, measured), measured)
+                if is_open and self.view is None:
+                    self.show_summary()
+                    self.draw_trend()
+            elif is_open and not self.dialog:
+                self.record(grade_measured(mechanic, measured), measured)
+
+    def save_result(self, r, measured=None):
+        row = {"time": round(time.time()), "mechanic": r.mechanic, "score": r.score,
+               "cancel_ms": r.cancel_ms, "checks": {c.name: [c.value, c.grade] for c in r.checks}}
+        if measured:
+            row["measured"] = measured
+        self.history[r.mechanic].append(row)
+        append(HISTORY, row)
+        return row
+
+    def record(self, r, measured=None):
         mechanic = r.mechanic
         self.last = r
-        row = {"time": round(time.time()), "mechanic": mechanic, "score": r.score,
-               "cancel_ms": r.cancel_ms, "checks": {c.name: [c.value, c.grade] for c in r.checks}}
-        self.history[mechanic].append(row)
-        append(HISTORY, row)
+        row = self.save_result(r, measured)
         if r.attempt is not None:
             self.raw.append({"time": row["time"], "source": "controller", "mechanic": mechanic,
                              "bindings": dict(self.s["bindings"]), "roll_side": self.s["roll_side"],
@@ -624,10 +707,21 @@ class App:
             self.bind_buttons[key] = b
             if key.startswith("airroll"):
                 self.button(d, "Clear", lambda k=key: self.set_binding(k, None)).grid(row=i, column=2)
+        self.label(d, "Open with the game", 11).grid(row=8, column=0, sticky="w", pady=(px(12), 0))
+        self.auto_button = self.button(d, "", self.toggle_auto_open)
+        self.auto_button.config(width=16)
+        self.auto_button.grid(row=8, column=1, padx=px(10), pady=(px(12), 0))
         self.button(d, "Done", self.close_bindings).grid(row=9, column=0, sticky="w", pady=(px(12), 0))
         self.paint_bindings()
 
+    def toggle_auto_open(self):
+        self.s["auto_open"] = not self.s["auto_open"]
+        save_auto_open(self.s["auto_open"])
+        self.paint_bindings()
+        self.save()
+
     def paint_bindings(self):
+        self.auto_button.config(text="On" if self.s["auto_open"] else "Off")
         for key, b in self.bind_buttons.items():
             waiting = key == self.rebinding
             b.config(text="Press a button" if waiting else self.button_name(self.s["bindings"][key]),
@@ -657,12 +751,15 @@ class App:
 
 
 def main():
+    if already_open():
+        return
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except OSError:
         pass
     root = tk.Tk()
-    App(root)
+    app = App(root)
+    save_auto_open(app.s["auto_open"])
     root.mainloop()
 
 

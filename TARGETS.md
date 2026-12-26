@@ -30,6 +30,20 @@ There are no official numbers for technique. The one official rule here is the f
 | Musty: ball position | 78-100 cm ahead | Guides say the front of the car. Own tries: hit 24 of 29 here, 42 of 88 further back | LearnRL |
 | 45, 90, 180: ball position | see `SETUP` in `flights.py` | Guides only use words such as "slightly forward on the hood"; the centimetres are estimates | LearnRL, [Dignitas](https://dignitas.gg/articles/how-to-master-the-45-degree-flick) |
 | 90, 180, musty: power | +30 km/h or more | Estimate | |
+| Wall dash: second tap | under 100 ms | Measured: 60 ms | [SpeedFlipple](https://speedflipple.com/learn/wall-dash) |
+| Wall dash: back on the wall | under 250 ms | Measured: 210 ms from one flip to the next pair of taps | [SpeedFlipple](https://speedflipple.com/learn/wall-dash) |
+| Wall dash: speed per dash | 8 km/h or more, or 79 km/h in all | Measured: 36 km/h over four, about 9 each. 79 is supersonic | [SpeedFlipple](https://speedflipple.com/learn/wall-dash) |
+| Zap dash: jump | under 80 ms after touching | Measured: 50 ms | [SpeedFlipple](https://speedflipple.com/learn/zap-dash) |
+| Zap dash: flip | under 100 ms after the jump | Measured: 60 ms | [SpeedFlipple](https://speedflipple.com/learn/zap-dash) |
+| Zap dash: speed gained | 15 km/h or more | Measured: 21 | [SpeedFlipple](https://speedflipple.com/learn/zap-dash) |
+| Recovery: speed kept | 95% or more | Measured: a clean landing keeps all of it, a tumble about 70% | [SpeedFlipple](https://speedflipple.com/learn/recovery) |
+| Recovery: wheels and nose | 100 ms, 20 degrees | Estimate | |
+| Ball carrying: all | 3 s, 80% of the time in the right spot | Estimate. Guides give no numbers | [LearnRL](https://learnrl.com/mechanics/hood-dribble) |
+| Ground-to-air and wall-to-air dribble: all | 1.5 s, under 3 m apart | Estimate. Guides give no numbers | [LearnRL](https://learnrl.com/mechanics/air-dribble), Dignitas ([1](https://dignitas.gg/articles/rocket-league-mechanics-air-dribbling-with-stizzy), [2](https://dignitas.gg/articles/setting-up-an-air-dribble-and-performing-them-a-guide-with-yukeo)) |
+| Kuxir pinch: ball height | 2.6-5 m | Guides say just above the curve. Own flights show the curve ending at about 2.5 m; the upper limit is an estimate | [LearnRL](https://learnrl.com/mechanics/kuxir-pinch), [Dignitas](https://dignitas.gg/articles/the-art-of-the-pinch-a-rocket-league-guide) |
+| Kuxir pinch: ball speed, flip timing, distance to the wall | 130 km/h, 200 ms, 20 cm | Estimate. Guides give no numbers | LearnRL |
+| Power shot: all | 100 km/h, flip within 350 ms, 30 cm off | Estimate. Guides give no numbers | [LearnRL](https://learnrl.com/mechanics/power-shot) |
+| Double tap | second touch in the air, on target | The definition of the move | [LearnRL](https://learnrl.com/mechanics/double-touch) |
 
 SpeedFlipple's figures were measured in its own copy of the game's physics, not in Rocket
 League. Second limits, the ones that give "Close" instead of "Miss", are estimates throughout.

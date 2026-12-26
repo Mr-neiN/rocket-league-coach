@@ -1,6 +1,7 @@
 """Rebuilds the full result of a past try from history.jsonl and raw.jsonl."""
 from engine import MECHANICS, Check, Result, Sample, Tracker, advise_follow, grade, grade_flipreset
 from flights import grade_flight
+from watch import grade_measured
 
 
 def _attempt(raw):
@@ -25,6 +26,8 @@ def _saved(row):
 
 def rebuild(row, raws, deadzone=0.5):
     """The Result for a history row, regraded with today's rules when its details were saved."""
+    if "measured" in row:
+        return grade_measured(row["mechanic"], row["measured"])
     if row["mechanic"] == "flipreset":
         near = [i for i, r in enumerate(raws) if r["source"] == "plugin" and r["event"]["type"] == "touch"
                 and abs(r["time"] - row["time"]) <= 2]

@@ -696,8 +696,164 @@ MECHANICS = {
             "If you flip before your nose is far enough down, you get a normal backflip.",
         ],
     },
+    "walldash": {
+        "folder": "Ground",
+        "source": "feed",
+        "name": "Wall dash",
+        "steps": [
+            "Drive along a side wall and keep holding throttle.",
+            "Wall on your left: hold {left}. Wall on your right: hold {right}. Don't let go until you're done.",
+            "Push the stick straight forward, not toward the wall.",
+            "Tap {jump} twice, very fast. The second tap flips you.",
+            "When your wheels are back on the wall, tap-tap again.",
+        ],
+        "practise": [
+            "Hold air roll and tap {jump} once. Repeat until you always snap back.",
+            "Do one dash, drive on, then do another.",
+            "Chain two, then three. Learn both walls.",
+        ],
+        "needs": [
+            ("Second tap", "under 100 ms after the first"),
+            ("Back on the wall", "under 250 ms after the flip"),
+        ],
+    },
+    "zapdash": {
+        "folder": "Ground",
+        "source": "feed",
+        "name": "Zap dash",
+        "steps": [
+            "Do a small hop, and tip your nose down so your front wheels land first.",
+            "Centre the stick and tap jump the moment they touch.",
+            "Push the stick forward and tap jump again at once to flip.",
+            "It's the opposite of a wavedash, which lands on the back wheels.",
+        ],
+        "needs": [
+            ("Jump", "under 80 ms after your front wheels touch"),
+            ("Flip", "under 100 ms after that jump"),
+            ("Speed gained", "+15 km/h or more"),
+        ],
+    },
+    "groundair": {
+        "folder": "Air",
+        "source": "feed",
+        "name": "Ground to air",
+        "steps": [
+            "Get the ball bouncing toward you in small bounces.",
+            "Right after a bounce, hit it with your hood and jump at the same moment.",
+            "Centre the stick and jump again, then tip your nose up.",
+            "Wait a beat, then follow, nose just under the ball.",
+            "Carry it softly with short taps of boost.",
+        ],
+        "needs": [
+            ("Time on the ball", "1.5 seconds or more"),
+            ("Distance", "never more than 3 m away"),
+        ],
+        "practise": [
+            "Only pop the ball up, until it rises just ahead of you.",
+            "Pop it, double jump and get one soft touch.",
+            "Add a second and third touch.",
+        ],
+    },
+    "airdribble": {
+        "folder": "Air",
+        "source": "feed",
+        "name": "Wall to air",
+        "steps": [
+            "Roll the ball up a side wall and follow just behind it.",
+            "Brake as you touch it near the top, then jump off.",
+            "Turn upright: hold {left} if the wall is on your left, {right} if it's on your right.",
+            "Wait a beat before you boost, or you knock it away.",
+            "Carry it on your nose with short taps of boost.",
+        ],
+        "needs": [
+            ("Time on the ball", "1.5 seconds or more"),
+            ("Distance", "never more than 3 m away"),
+        ],
+        "practise": [
+            "No ball: jump off the wall and turn upright.",
+            "Only roll the ball up and pop it off cleanly.",
+            "Training pack: 1F27-4030-7FDE-B4D5",
+        ],
+    },
+    "doubletap": {
+        "folder": "Shots",
+        "source": "feed",
+        "name": "Double tap",
+        "steps": [
+            "Hit the ball hard in the air, at the backboard above the goal.",
+            "Stop boosting right after the touch, and stay in the air.",
+            "Meet the rebound with short bursts of boost.",
+            "Turn it down into the goal with your second touch.",
+        ],
+        "needs": [
+            ("Second touch", "in the air, after the backboard"),
+            ("Direction", "on target"),
+        ],
+    },
+    "powershot": {
+        "folder": "Shots",
+        "source": "feed",
+        "name": "Power shot",
+        "steps": [
+            "Line up with the middle of the ball and keep boosting.",
+            "Jump a few car lengths before you reach it.",
+            "Front flip just before you hit it, so your nose swings through the middle.",
+            "Keep the stick forward until the ball is gone.",
+        ],
+        "needs": [
+            ("Your speed", "70 km/h or more"),
+            ("Flip", "less than 350 ms before you hit it"),
+            ("Lined up", "within 30 cm of the middle"),
+            ("Ball speed", "100 km/h or more"),
+        ],
+    },
+    "kuxir": {
+        "folder": "Shots",
+        "source": "feed",
+        "name": "Kuxir pinch",
+        "steps": [
+            "Roll the ball at a side wall, fairly fast, no bouncing.",
+            "Follow a few car lengths behind, at an angle.",
+            "Jump before it climbs and roll a quarter turn. Wall on your left: {left}. On your right: {right}.",
+            "Flip diagonally: stick forward and away from the wall.",
+            "Hit its side with your front corner, above the curve.",
+        ],
+        "needs": [
+            ("Ball height", "2.6 to 5 m, just above the curve"),
+            ("Ball speed", "130 km/h or more"),
+        ],
+        "practise": [
+            "Only roll it, and watch where it leaves the curve.",
+            "Follow it, jump and turn, without hitting it.",
+            "Training pack: 0E99-5226-5F68-4804",
+        ],
+    },
+    "recovery": {
+        "folder": "Background",
+        "source": "feed",
+        "passive": True,
+        "name": "Recoveries",
+        "steps": [
+            "Just play. Every landing after a real flight is graded quietly.",
+            "Get your wheels toward the ground early. Air roll the short way.",
+            "Point your nose the way you're flying.",
+            "Hold powerslide as you touch down, and keep your foot down.",
+        ],
+    },
+    "carry": {
+        "folder": "Background",
+        "source": "feed",
+        "passive": True,
+        "name": "Ball carrying",
+        "steps": [
+            "Just play. Every carry of a second or more is graded quietly.",
+            "Let the ball settle over your hood.",
+            "If it creeps forward, speed up. If it creeps back, let off.",
+            "If it drifts sideways, steer gently toward it.",
+        ],
+    },
 }
-FOLDERS = ["Ground", "Air", "Flicks"]
+FOLDERS = ["Ground", "Air", "Flicks", "Shots", "Background"]
 
 
 def grade(mechanic, attempt, bindings, deadzone=0.5, roll_side="either"):

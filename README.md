@@ -5,9 +5,14 @@ tells you the one thing to fix next.
 
 | Folder | Mechanics |
 |---|---|
-| Ground | Speedflip, half flip, wavedash |
-| Air | Fast aerial, flip reset |
+| Ground | Speedflip, half flip, wavedash, wall dash, zap dash |
+| Air | Fast aerial, flip reset, ground-to-air and wall-to-air dribble |
 | Flicks | 45°, 90°, 180°, musty |
+| Shots | Power shot, double tap, Kuxir pinch |
+| Background | Recoveries, ball carrying |
+
+Background mechanics are graded quietly while you practise anything else. Open their tab to
+see how your last 20 went. The others are graded only while their own tab is open.
 
 Speedflips, half flips and fast aerials are graded from your controller alone. The
 others need the BakkesMod plugin in `plugin/`, because only the game knows where the
@@ -34,6 +39,11 @@ custom training.
 1. Install [BakkesMod](https://bakkesmod.com).
 2. Copy `FlipCoach.dll` from the release to `%APPDATA%\bakkesmod\bakkesmod\plugins`.
 3. Start Rocket League with anti-cheat off, press F6 and enter `plugin load flipcoach`.
+
+BakkesMod loads it by itself from then on if you add `plugin load flipcoach` to
+`%APPDATA%\bakkesmod\bakkesmod\cfg\plugins.cfg`. The plugin then opens the coach with the
+game, once you've opened the coach yourself one time. To stop that, turn off **Open with the
+game** under **Buttons**.
 
 To update it, enter `plugin unload flipcoach`, replace the file, then load it again.
 
@@ -67,6 +77,7 @@ its source, and whether it was measured, taken from a guide or estimated.
 
 ```powershell
 python test_engine.py
+python test_watch.py
 ```
 
 `build.ps1` also runs the plugin's own tests.

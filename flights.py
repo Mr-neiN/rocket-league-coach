@@ -8,7 +8,7 @@ Wavedash:  https://dignitas.gg/articles/wave-dashing-a-rocket-league-guide
 import math
 from collections import namedtuple
 
-from engine import GREAT, INFO, MISS, OK, Check, Result, _direction, _on_target, _score
+from engine import GREAT, INFO, MECHANICS, MISS, OK, Check, Result, _direction, _on_target, _score
 
 P = namedtuple("P", "t cx cy cz vx vy vz yaw pitch roll bx by bz ux uy uz wheels flags sf sr boost")
 KMH = 0.036
@@ -118,9 +118,9 @@ def ring_message(mechanic):
 
 
 def requirements(mechanic):
-    """[(what, what's needed)] for a good flick, from the limits it's graded by. Empty for the rest."""
+    """[(what, what's needed)] to do it well. For flicks, from the limits they're graded by."""
     if mechanic not in SETUP:
-        return []
+        return MECHANICS[mechanic].get("needs", [])
     (nearest, farthest), _, side, _ = SETUP[mechanic]
     flip = {"flick45": "diagonally back, away from your turn", "flick90": "sideways, away from your turn"}
     return [("Ball", f"{nearest}-{farthest} cm ahead, within {side} cm of centre"),

@@ -24,13 +24,14 @@
 #include "approach.h"
 #include "flight.h"
 #include "guides.h"
+#include "launch.h"
 #include "reset_detector.h"
 #include "reset_follow.h"
 #include "ring.h"
 
 static constexpr unsigned short COACH_PORT = 49731;
 // Bump v together with PLUGIN_VERSION in coach.pyw whenever the messages change.
-static const char* HELLO = "{\"type\":\"hello\",\"v\":10}";
+static const char* HELLO = "{\"type\":\"hello\",\"v\":11}";
 static const char* TICK = "Function TAGame.Car_TA.SetVehicleInput";
 
 static Vector upOf(Rotator r) {
@@ -82,6 +83,11 @@ public:
             TICK, [this](CarWrapper car, void*, std::string) { onTick(car); });
         cvarManager->log("Flip coach loaded");
         send(HELLO);
+        if (started && !coachIsOpen(COACH_PORT)) {
+            const auto coach = savedCoach(gameWrapper->GetDataFolder() / "flipcoach.txt");
+            if (!coach.empty())
+                cvarManager->log(openCoach(coach) ? "Flip coach: opening the coach" : "Flip coach: couldn't open the coach");
+        }
     }
 
     void onUnload() override {
@@ -211,14 +217,14 @@ private:
         if (needs.empty() || !show || !show.getBoolValue()) return;
         const Vector2 screen = canvas.GetSize();
         const float scale = screen.Y / 720.0f, row = 20 * scale, left = screen.X * 0.02f, top = screen.Y * 0.3f;
-        float width = canvas.GetStringSize("For a good shot", scale, scale).X;
+        float width = canvas.GetStringSize("What you need", scale, scale).X;
         for (const auto& line : needs) width = std::max(width, canvas.GetStringSize(line, scale, scale).X);
         canvas.SetColor(LinearColor{0, 0, 0, 150});
         canvas.SetPosition(Vector2F{left - 8 * scale, top - 6 * scale});
         canvas.FillBox(Vector2F{width + 16 * scale, row * (needs.size() + 1) + 12 * scale});
         canvas.SetColor(LinearColor{40, 255, 110, 255});
         canvas.SetPosition(Vector2F{left, top});
-        canvas.DrawString("For a good shot", scale, scale);
+        canvas.DrawString("What you need", scale, scale);
         canvas.SetColor(LinearColor{255, 255, 255, 255});
         for (size_t i = 0; i < needs.size(); ++i) {
             canvas.SetPosition(Vector2F{left, top + row * (i + 1)});
@@ -340,6 +346,16 @@ private:
         air.stickForward = in.DodgeForward;
         air.stickRight = in.DodgeStrafe;
         air.boosting = in.HoldingBoost || in.ActivateBoost;
+        // The live feed for watch.py: 60 a second, plus the exact moment anything changes.
+        // Bit 8, the jump button, is only for the feed: the flight recorder takes any bit as a jump.
+        FlightTick live = air;
+        live.flags |= in.Jump ? 8 : 0;
+        if (k.t - lastFrame > 0.012 || live.flags != sentFlags || air.wheels != sentWheels) {
+            lastFrame = k.t;
+            sentFlags = live.flags;
+            sentWheels = air.wheels;
+            send("{\"type\":\"frame\",\"point\":" + point(live) + "}");
+        }
         if (auto done = flights.feed(air)) report(*done);
         turn.feed(k.worldWheels, k.jumped, k.doubleJumped || k.dodging, air.yaw, air.pitch, k.ballDistance < 300,
                   guide.noseDown);
@@ -402,18 +418,19 @@ private:
     }
 
     // Field order must match P in flights.py.
-    void report(const std::vector<FlightTick>& flight) {
-        std::string full = "{\"type\":\"flight\",\"points\":[";
+    static std::string point(const FlightTick& p) {
         char item[256];
-        for (size_t i = 0; i < flight.size(); ++i) {
-            const FlightTick& p = flight[i];
-            std::snprintf(item, sizeof item,
-                          "%s[%.3f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.1f,%.1f,%.1f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%d,%d,%.2f,%.2f,%d]",
-                          i ? "," : "", p.t, p.car[0], p.car[1], p.car[2], p.carVel[0], p.carVel[1], p.carVel[2],
+        std::snprintf(item, sizeof item,
+                          "[%.3f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.1f,%.1f,%.1f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%d,%d,%.2f,%.2f,%d]",
+                          p.t, p.car[0], p.car[1], p.car[2], p.carVel[0], p.carVel[1], p.carVel[2],
                           p.yaw, p.pitch, p.roll, p.ball[0], p.ball[1], p.ball[2], p.ballVel[0], p.ballVel[1],
                           p.ballVel[2], p.wheels, p.flags, p.stickForward, p.stickRight, p.boosting ? 1 : 0);
-            full += item;
-        }
+        return item;
+    }
+
+    void report(const std::vector<FlightTick>& flight) {
+        std::string full = "{\"type\":\"flight\",\"points\":[";
+        for (size_t i = 0; i < flight.size(); ++i) full += (i ? "," : "") + point(flight[i]);
         send(full + "]}");
     }
 
@@ -447,7 +464,8 @@ private:
     ResetDetector detector;
     ResetFollow follow;
     FlightRecorder flights;
-    double lastHello = 0;
+    double lastHello = 0, lastFrame = 0;
+    int sentFlags = 0, sentWheels = 0;
     std::optional<RingTarget> ring;
     std::vector<std::string> needs;
     Guide guide;
@@ -458,4 +476,4 @@ private:
     sockaddr_in to{};
 };
 
-BAKKESMOD_PLUGIN(FlipCoach, "Flip coach", "0.10", PLUGINTYPE_FREEPLAY | PLUGINTYPE_CUSTOM_TRAINING)
+BAKKESMOD_PLUGIN(FlipCoach, "Flip coach", "0.12", PLUGINTYPE_FREEPLAY | PLUGINTYPE_CUSTOM_TRAINING)
