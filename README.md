@@ -27,12 +27,15 @@ Your tries are saved next to the app in `history.jsonl` and `raw.jsonl`. Git ign
 
 ## The plugin
 
-The plugin only reads the game state, only works in free play and custom training, and
-sends it to the app on your own PC (UDP port 49731).
+The plugin reads the game state, sends it to the app on your own PC (UDP port 49731) and
+draws guides on your screen. It never controls your car, and only works in free play and
+custom training.
 
 1. Install [BakkesMod](https://bakkesmod.com).
 2. Copy `FlipCoach.dll` from the release to `%APPDATA%\bakkesmod\bakkesmod\plugins`.
 3. Start Rocket League with anti-cheat off, press F6 and enter `plugin load flipcoach`.
+
+To update it, enter `plugin unload flipcoach`, replace the file, then load it again.
 
 To build it yourself, install the Microsoft C++ Build Tools and run this. It uses the SDK
 that comes with BakkesMod, and puts the DLL in `plugin\build`:
@@ -41,16 +44,24 @@ that comes with BakkesMod, and puts the DLL in `plugin\build`:
 powershell -ExecutionPolicy Bypass -File plugin\build.ps1
 ```
 
+For flicks, the plugin draws a green ring on the ground. Line the ball's own ground ring up
+with it before you jump; it gets thicker when the ball is in the right place. If the sizes
+don't match, change it in the F6 console, for example `flipcoach_ring_size 100` (0 hides it).
+It also lists what a good shot needs on the left of the screen; `flipcoach_list 0` hides that.
+
+Two more guides help while you're in the air:
+
+- **Flicks:** a bar shows how far you've turned, or how far your nose is down for a musty.
+  Flip when the marker is in the green part.
+- **Flip reset:** after a reset, a green ring shows where to point your nose to catch the
+  ball, and a white dot shows where it points now. Boost when they meet.
+
+The **Guides** button in the coach turns the rings and the bar on and off.
+
 ## Where the targets come from
 
-How to do each move comes from published guides:
-[45° flick](https://dignitas.gg/articles/how-to-master-the-45-degree-flick),
-[other flicks](https://dignitas.gg/articles/a-rocket-league-guide-to-different-flicks-with-yukeo),
-[wavedash](https://dignitas.gg/articles/wave-dashing-a-rocket-league-guide).
-Gravity, flip and boost figures come from [RocketSim](https://github.com/ZealanL/RocketSim).
-
-The grading limits, such as "turn 25-65°", are estimates, not official numbers. The
-wavedash and flick limits have only been tested on simulated flights so far.
+There are no official numbers for most of this. [TARGETS.md](TARGETS.md) lists every target,
+its source, and whether it was measured, taken from a guide or estimated.
 
 ## Tests
 

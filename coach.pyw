@@ -15,13 +15,13 @@ import replay
 from engine import (DEFAULT_BINDINGS, FOLDERS, GREAT, INFO, MECHANICS, MISS, OK, ROLL_SIDES, TARGETS, Tracker, _roll_dir, grade,
                     advise_follow, grade_flipreset)
 
-from flights import grade_flight
+from flights import grade_flight, guide_message, list_message, requirements, ring_message
 
 HERE = Path(__file__).resolve().parent
 SETTINGS = HERE / "settings.json"
 HISTORY = HERE / "history.jsonl"  # one graded result per line
 RAW = HERE / "raw.jsonl"          # what each result was graded from, so it can be regraded
-PLUGIN_VERSION = 7     # must match HELLO in plugin/FlipCoach.cpp
+PLUGIN_VERSION = 10     # must match HELLO in plugin/FlipCoach.cpp
 PLUGIN_PORT = 49731  # must match COACH_PORT in plugin/FlipCoach.cpp
 
 BG, PANEL, LINE = "#12161d", "#1b212b", "#2d3644"
@@ -35,7 +35,7 @@ FONT = "Segoe UI"
 
 def load_settings():
     s = {"bindings": dict(DEFAULT_BINDINGS), "mechanic": "speedflip", "sound": True,
-         "voice": True, "on_top": True, "dodge_deadzone": 0.5, "roll_side": "left", "last_open": {}}
+         "voice": True, "on_top": True, "dodge_deadzone": 0.5, "roll_side": "left", "last_open": {}, "ring": True}
     try:
         saved = json.loads(SETTINGS.read_text("utf-8"))
         s["bindings"].update(saved.pop("bindings", {}))
@@ -127,8 +127,9 @@ class App:
         self.s = load_settings()
         self.history = load_history()
         self.raw = load_raw()
-        for row in self.history["flipreset"]:  # early tries were scored by rules that were wrong
-            row["score"] = replay.rebuild(row, self.raw).score
+        for rows in self.history.values():  # the rules have changed, so score old tries by today's
+            for row in rows:
+                row["score"] = replay.rebuild(row, self.raw, self.s["dodge_deadzone"]).score
         self.view = None  # which past try is open; None means the latest
         self.events = queue.SimpleQueue()
         self.tracker = Tracker(self.s["bindings"])
@@ -137,7 +138,9 @@ class App:
         self.pad_name = None
         self.plugin_seen = None  # when the plugin last said hello
         self.plugin_on = False
+        self.plugin_sock = self.plugin_address = None
         self.plugin_old = False
+        self.plugin_v = 0
         self.last = None
         self.rebinding = None
         self.dialog = None
@@ -170,9 +173,11 @@ class App:
             sock.bind(("127.0.0.1", PLUGIN_PORT))
         except OSError:
             return  # another coach window has it
+        self.plugin_sock = sock
         while True:
             try:
-                self.events.put(("plugin", json.loads(sock.recv(65535))))
+                data, self.plugin_address = sock.recvfrom(65535)
+                self.events.put(("plugin", json.loads(data)))
             except (OSError, ValueError):
                 pass
 
@@ -219,7 +224,7 @@ class App:
         foot.pack(side="bottom", fill="x", pady=(px(10), 0))
         self.button(foot, "Buttons", self.open_bindings).pack(side="left")
         self.toggles = {}
-        for key, name in (("sound", "Sound"), ("voice", "Voice"), ("on_top", "Stay on top")):
+        for key, name in (("sound", "Sound"), ("voice", "Voice"), ("on_top", "Stay on top"), ("ring", "Guides")):
             b = self.button(foot, name, lambda k=key: self.toggle(k))
             b.config(padx=px(8))
             b.pack(side="left", padx=(px(6), 0))
@@ -285,6 +290,8 @@ class App:
         self.s[key] = not self.s[key]
         if key == "on_top":
             self.root.attributes("-topmost", self.s[key])
+        if key == "ring":
+            self.send_guides()
         self.paint_toggles()
         self.save()
 
@@ -310,6 +317,7 @@ class App:
         self.save()
         self.last = None
         self.view = None
+        self.send_guides()
         for k, b in self.tabs.items():
             b.config(bg=ACCENT if k == key else PANEL, fg="#0b1016" if k == key else TEXT)
         self.score.pack_forget()
@@ -343,6 +351,16 @@ class App:
                 row=i, column=0, sticky="nw", padx=(0, self.px(12)), pady=self.px(6))
             self.label(self.body, step, 11, wraplength=self.px(360)).grid(
                 row=i, column=1, sticky="w", pady=self.px(6))
+        needs = requirements(self.s["mechanic"])
+        if not needs:
+            return
+        box = tk.Frame(self.body, bg=PANEL, padx=self.px(12), pady=self.px(8))
+        box.grid(row=len(MECHANICS[self.s["mechanic"]]["steps"]), column=0, columnspan=2, sticky="ew",
+                 pady=(self.px(10), 0))
+        self.label(box, "For a good shot", 10, COLOR[GREAT], True).grid(row=0, column=0, columnspan=2, sticky="w")
+        for i, (what, need) in enumerate(needs, 1):
+            self.label(box, what, 9, DIM).grid(row=i, column=0, sticky="nw", padx=(0, self.px(14)))
+            self.label(box, need, 9).grid(row=i, column=1, sticky="w")
 
     def show_result(self, r):
         px = self.px
@@ -377,7 +395,7 @@ class App:
         if aerial:
             z0, z1 = (a.jump_t + targets[k][0] / 1000 for k in ("hold", "gap"))
         else:
-            z0, z1 = a.dodge_t, a.dodge_t + targets["cancel"][0] / 1000
+            z0, z1 = (a.dodge_t + ms / 1000 for ms in targets["cancel"])
         c.create_rectangle(X(z0), top, X(z1), bottom, fill="#24473a", outline="")
         c.create_text(X(z0), px(13), text="Jump again in here" if aerial else "Cancel in here", fill=COLOR[GREAT], font=small, anchor="w")
         c.create_line(left, Y(0), width - right, Y(0), fill=LINE)
@@ -487,23 +505,41 @@ class App:
                   self.s["roll_side"])
         if not r.counted:
             # Leave the last graded attempt on screen; just say why this one was skipped.
-            if self.last is None:
+            if self.last is None and self.view is None:
                 self.headline.config(text=r.headline, fg=DIM)
             return
         self.record(r)
 
+    def send_guides(self):
+        """Tells the plugin what to draw in the game for the open mechanic."""
+        if self.plugin_address:
+            on, mechanic = self.s["ring"], self.s["mechanic"]
+            # Plugins before 10 take any message they don't know as "hide the ring".
+            texts = [ring_message(mechanic) if on else "ring off"]
+            if self.plugin_v >= 9:
+                texts.append(list_message(mechanic))
+            if self.plugin_v >= 10:
+                texts.append(guide_message(mechanic) if on else "guide off")
+            try:
+                for text in texts:
+                    self.plugin_sock.sendto(text.encode(), self.plugin_address)
+            except OSError:
+                pass
+
     def set_plugin(self, on):
         self.plugin_on = on
-        if MECHANICS[self.s["mechanic"]]["source"] != "controller" and self.last is None:
+        if MECHANICS[self.s["mechanic"]]["source"] != "controller" and self.last is None and self.view is None:
             self.show_prompt()
 
     def on_plugin(self, e):
         self.plugin_seen = time.monotonic()
         if e["type"] == "hello":
-            old = e.get("v", 0) < PLUGIN_VERSION
+            self.plugin_v = e.get("v", 0)
+            old = self.plugin_v < PLUGIN_VERSION
             if old != self.plugin_old or not self.plugin_on:
                 self.plugin_old = old
                 self.set_plugin(True)
+            self.send_guides()
         if e["type"] not in ("hello", "flight"):
             self.raw.append({"time": round(time.time()), "source": "plugin", "event": e})
             append(RAW, self.raw[-1])
@@ -514,7 +550,7 @@ class App:
                 self.record(r)
                 self.raw.append({"time": self.history[mechanic][-1]["time"], "source": "plugin", "event": e})
                 append(RAW, self.raw[-1])
-            elif self.last is None:
+            elif self.last is None and self.view is None:
                 self.headline.config(text=r.headline, fg=DIM)
             return
         if mechanic != "flipreset" or self.dialog:

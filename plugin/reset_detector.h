@@ -83,6 +83,9 @@ public:
         return out;
     }
 
+    // True from the moment of a reset until you flip or land.
+    bool holding() const { return (hasReset || (active && touch.got)) && usedAt < 0; }
+
 private:
     static constexpr float NEAR_BALL = 220;   // ball radius is about 92
     static constexpr double MIN_AIR = 0.25, SETTLE = 0.1;

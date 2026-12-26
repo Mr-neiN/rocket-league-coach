@@ -2,7 +2,7 @@ import math
 import unittest
 
 import pads
-from flights import grade_flight
+from flights import P, _ball_on_car, grade_flight, guide_message, list_message, ring_message
 from engine import DEFAULT_BINDINGS as B, Sample, Tracker, advise_follow, best_flip, catch_up, flip_path, grade, grade_flipreset
 
 
@@ -28,7 +28,7 @@ def speedflip(cancel=60, gap=90, x=0.5, y=0.85):
                 (d + 250, 0.6, -0.8, "east west"), (d + 640, 0, 0, ""))
 
 
-def halfflip(cancel=100, roll=True, x=0.0):
+def halfflip(cancel=300, roll=True, x=0.0):
     late = "west" if roll else ""
     return play((0, 0, 0, ""), (100, x, -1, "south"), (160, x, -1, ""), (240, x, -1, "south"),
                 (240 + cancel, 0, 1, ""), (240 + cancel + 100, 0.6, 0.8, late), (940, 0, 0, ""))
@@ -54,7 +54,7 @@ class Speedflip(unittest.TestCase):
     def test_late_cancel_is_the_headline(self):
         [a] = speedflip(cancel=200)
         r = grade("speedflip", a, B)
-        self.assertEqual(r.headline, "Cancel sooner. Stick back was 120 ms late.")
+        self.assertEqual(r.headline, "Cancel sooner. Stick back was 100 ms late.")
         self.assertLess(r.score, 80)
 
     def test_slow_second_jump(self):
@@ -94,10 +94,15 @@ class Halfflip(unittest.TestCase):
         b = {**B, "airroll_left": "l1", "airroll_right": "r1"}
         for button in ("l1", "r1"):
             [a] = play((0, 0, 0, ""), (100, 0, -1, "south"), (160, 0, -1, ""), (240, 0, -1, "south"),
-                       (340, 0, 1, "south " + button), (400, 0, 1, button), (940, 0, 0, ""))
+                       (540, 0, 1, "south " + button), (600, 0, 1, button), (940, 0, 0, ""))
             r = grade("halfflip", a, b)
             self.assertEqual(r.score, 100, r.checks)
-            self.assertEqual(by_name(r, "Air roll").value, "100 ms")
+            self.assertEqual(by_name(r, "Air roll").value, "300 ms")
+
+    def test_half_flip_cancel_can_be_too_early(self):
+        for ms, word in ((100, "Cancel later"), (300, "Clean"), (550, "Cancel sooner")):
+            [a] = halfflip(cancel=ms)
+            self.assertIn(word, grade("halfflip", a, B).headline)
 
     def test_chosen_roll_side(self):
         [a] = halfflip()  # rolls right
@@ -278,7 +283,7 @@ class Follow(unittest.TestCase):
         self.assertIn("Great use", self.tip(hit=True, ball=[0, -3000, 600], velocity=[0, -2500, 200]))
 
 
-def flight(yaw=0, pitch=0, stick=(1, 0), flip_at=0.5, land_at=1.2, ball=(20, 0, 130), kick=1500, gain=0,
+def flight(yaw=0, pitch=0, stick=(1, 0), flip_at=0.5, land_at=1.2, ball=(35, 0, 130), kick=1500, gain=0,
            height=100):
     """Drives along +x at 1000, jumps at 0, flips at flip_at, lands at land_at."""
     out = []
@@ -309,8 +314,44 @@ class Flicks(unittest.TestCase):
 
     def test_musty_needs_the_nose_past_straight_down(self):
         # past vertical the game reports the yaw reversed and the pitch coming back up
-        self.assertEqual(grade_flight("musty", flight(yaw=180, pitch=-70, stick=(-1, 0), kick=2500)).score, 100)
-        self.assertIn("further down", grade_flight("musty", flight(pitch=-40, stick=(-1, 0), kick=2500)).headline)
+        self.assertEqual(grade_flight("musty", flight(yaw=180, pitch=-70, stick=(-1, 0), kick=2500,
+                                                       ball=(88, 0, 130))).score, 100)
+        self.assertIn("further down", grade_flight("musty", flight(pitch=-40, stick=(-1, 0), kick=2500,
+                                                                  ball=(88, 0, 130))).headline)
+
+    def test_ball_position(self):
+        def headline(name, x, y=0, **k):
+            return grade_flight(name, flight(yaw=k.pop("yaw", 180), stick=k.pop("stick", (-1, 0)), kick=2500,
+                                             ball=(x, y, 130), **k)).headline
+        self.assertIn("48 centimetres too far back", headline("musty", 30, pitch=-70))
+        self.assertIn("too far forward", headline("musty", 130, pitch=-70))
+        self.assertIn("35 centimetres too far forward", headline("flick90", 120, yaw=90, stick=(0, -1)))
+        self.assertIn("Steer right", headline("flick180", 30, 60, yaw=175))
+        missed = grade_flight("musty", flight(yaw=180, pitch=-70, stick=(-1, 0), kick=1000, ball=(30, 0, 130)))
+        self.assertRegex(missed.headline, "missed the ball.*too far back")
+
+    def test_ball_position_follows_the_car(self):
+        pts = [P(*p) for p in flight()]
+        turned = [p._replace(yaw=90, bx=p.cx - 10, by=p.cy + 60) for p in pts]   # facing +y
+        ahead, right = _ball_on_car(turned)
+        self.assertAlmostEqual(ahead, 60)
+        self.assertAlmostEqual(right, 10)
+
+    def test_ring_message(self):
+        self.assertEqual(ring_message("musty"), "ring 89 78 100 20")  # plugin/test_detector.cpp reads this
+        self.assertEqual(ring_message("halfflip"), "ring off")
+        self.assertEqual(guide_message("musty"), "guide turn 90 150 1")
+        self.assertEqual(guide_message("flick180"), "guide turn 155 180 0")
+        self.assertEqual((guide_message("flipreset"), guide_message("wavedash")), ("guide aim", "guide off"))
+
+    def test_requirements_always_show(self):
+        for name in ("flick45", "flick90", "flick180", "musty"):
+            text = list_message(name)
+            self.assertTrue(text.isascii() and len(text) < 500, text)
+            self.assertEqual(text.count("\n"), 3)
+        self.assertEqual(list_message("halfflip"), "list ")
+        missed = grade_flight("flick45", flight(yaw=45, stick=(-0.7, -0.7), kick=1000))
+        self.assertEqual((missed.checks[-1].name, missed.checks[-1].target), ("Ball speed", "90 or more"))
 
     def test_needs_a_carry(self):
         self.assertFalse(grade_flight("flick45", flight(yaw=45, stick=(-1, -1), ball=(900, 0, 100))).counted)
@@ -320,6 +361,13 @@ class Wavedash(unittest.TestCase):
     def test_clean(self):
         r = grade_flight("wavedash", flight(pitch=20, flip_at=0.62, land_at=0.7, gain=480))
         self.assertEqual(r.score, 100, r.checks)
+
+    def test_steep_tilt_is_fine_up_to_the_guides_limit(self):
+        def tilt(pitch):
+            return grade_flight("wavedash", flight(pitch=pitch, flip_at=0.62, land_at=0.7, gain=480))
+        self.assertEqual(tilt(45).score, 100)
+        self.assertEqual(tilt(68).score, 100)
+        self.assertIn("Tilt less", tilt(82).headline)
 
     def test_early_late_and_high(self):
         early = grade_flight("wavedash", flight(pitch=20, flip_at=0.4, land_at=0.7, gain=480))

@@ -17,11 +17,10 @@ ROLL_SIDES = {"left": -1, "right": 1, "either": 0}
 DODGE_WINDOW = 1.45   # the second jump is lost about this long after the first
 TAIL = 0.75           # how long to keep recording after the dodge
 
-# Timing targets: (great, ok), in ms unless noted. These are coaching estimates,
-# not numbers published by Psyonix. Loosen or tighten them here.
-TARGETS = {
-    "speedflip": {"gap": (110, 170), "cancel": (80, 130)},
-    "halfflip": {"gap": (200, 300), "cancel": (150, 230), "roll": (350, 500)},
+# Timing targets: (great, ok), except the cancels, which are windows. Loosen or tighten them here.
+TARGETS = {  # milliseconds; where each number comes from is in TARGETS.md
+    "speedflip": {"gap": (150, 220), "cancel": (0, 100), "cancel_ok": (0, 120)},
+    "halfflip": {"gap": (200, 300), "cancel": (230, 380), "cancel_ok": (170, 450), "roll": (450, 600)},
     "fastaerial": {"gap": (300, 400), "hold": (150, 90), "boost": (100, 200)},
 }
 
@@ -145,14 +144,19 @@ def _gap_check(a, limits, name="Second jump"):
     return Check(name, grade, f"{gap} ms", f"under {limits[0]} ms", tip, 2)
 
 
-def _cancel_check(cancel, limits, way):
+def _cancel_check(cancel, targets, way):
+    (first, last), (ok_first, ok_last) = targets["cancel"], targets["cancel_ok"]
+    target = f"{first}-{last} ms" if first else f"under {last} ms"
     if cancel is None:
-        return Check("Flip cancel", MISS, "never", f"under {limits[0]} ms",
-                     f"Pull the stick fully {way} right after the flip.", 4)
+        when = "about 0.3 seconds into" if first else "right after"
+        return Check("Flip cancel", MISS, "never", target, f"Push the stick fully {way} {when} the flip.", 4)
     ms = _ms(cancel)
-    late = max(0, ms - limits[0])
-    return Check("Flip cancel", _under(ms, limits), f"{ms} ms", f"under {limits[0]} ms",
-                 f"Cancel sooner. Stick {way} was {late} ms late.", 4)
+    grade = GREAT if first <= ms <= last else OK if ok_first <= ms <= ok_last else MISS
+    if ms < first:
+        tip = f"Cancel later. Stick {way} was {first - ms} ms early, so the car stops before it's all the way round."
+    else:
+        tip = f"Cancel sooner. Stick {way} was {ms - last} ms late."
+    return Check("Flip cancel", grade, f"{ms} ms", target, tip, 4)
 
 
 def _ignored(mechanic, attempt, why):
@@ -194,7 +198,7 @@ def grade_speedflip(a, b, deadzone, roll_side):
         _gap_check(a, targets["gap"]),
         Check("Flip angle", GREAT if 20 <= angle <= 50 else OK if 12 <= angle <= 60 else MISS,
               f"{angle:.0f}° {word}", "20–50°", tip, 2),
-        _cancel_check(cancel, targets["cancel"], "back"),
+        _cancel_check(cancel, targets, "back"),
     ]
     end = a.dodge_t + 0.6
     held = 0 if cancel is None else a.share(a.dodge_t + cancel, end, lambda s: s.y <= -0.5)
@@ -225,7 +229,7 @@ def grade_halfflip(a, b, deadzone, roll_side):
         _gap_check(a, targets["gap"]),
         Check("Straight back", _under(angle, (12, 25)), f"{angle:.0f}° {word}" if angle >= 1 else "0°", "under 12°",
               f"Pull straight back. The stick drifted {word}.", 2),
-        _cancel_check(cancel, targets["cancel"], "forward"),
+        _cancel_check(cancel, targets, "forward"),
     ]
     held = 0
     if cancel is not None:
@@ -364,7 +368,7 @@ def _window(track):
 
 
 BOOST = 1058       # how hard boost pushes, in game units per second squared
-TURN_TIME = 0.2    # allowance for getting the nose round. An estimate.
+TURN_RATE = 12.46  # how fast full stick speeds up a turn, in radians per second squared. RocketSim.
 
 
 def _aim_words(ahead, right, up):
@@ -401,12 +405,20 @@ def catch_up(track):
     size = math.hypot(*gap)
     leaving = sum(g * d for g, d in zip(gap, drift)) / size  # how fast the ball pulls away
 
+    def off(point, way):
+        yaw, pitch = math.radians(point[10]), math.radians(point[11])
+        nose = (math.cos(pitch) * math.cos(yaw), math.cos(pitch) * math.sin(yaw), math.sin(pitch))
+        return math.degrees(math.acos(max(-1, min(1, sum(n * a for n, a in zip(nose, way))))))
+
     seconds = aim = None
-    for i in range(3, 31):
+    turning = 0  # how long it takes to get the nose round
+    for i in range(3, 41):
         t = i / 20
         path = [g + d * t for g, d in zip(gap, drift)]
-        if 0.5 * BOOST * max(0, t - TURN_TIME) ** 2 >= math.hypot(*path) - CONTACT:
-            seconds, aim = t, [p / math.hypot(*path) for p in path]
+        way = [p / math.hypot(*path) for p in path]
+        turning = math.sqrt(2 * math.radians(off(first, way)) / TURN_RATE)
+        if 0.5 * BOOST * max(0, t - turning) ** 2 >= math.hypot(*path) - CONTACT:
+            seconds, aim = t, way
             break
 
     checks = [Check("Ball left you at", GREAT if leaving < 250 else OK if leaving < 500 else MISS,
@@ -417,26 +429,22 @@ def catch_up(track):
 
     c, s = math.cos(math.radians(first[10])), math.sin(math.radians(first[10]))
     where = _aim_words(aim[0] * c + aim[1] * s, -aim[0] * s + aim[1] * c, aim[2])
-    length = f"{max(0.1, seconds - TURN_TIME):.1f} seconds"
+    length = f"{max(0.1, seconds - turning):.1f} seconds"
 
-    def off(point):
-        yaw, pitch = math.radians(point[10]), math.radians(point[11])
-        nose = (math.cos(pitch) * math.cos(yaw), math.cos(pitch) * math.sin(yaw), math.sin(pitch))
-        return math.degrees(math.acos(max(-1, min(1, sum(n * a for n, a in zip(nose, aim))))))
-
+    ready = round(max(0.3, turning + 0.1), 1)  # turn first, then boost
     boosts = [p for p in track if p[12]]
     start = boosts[0][0] if boosts else None
-    checks.append(Check("Boost after reset", GREAT if start is not None and start <= 0.35 else MISS,
-                        "none" if start is None else f"at {start:.1f} s", "by 0.3 s", "", 0))
+    checks.append(Check("Boost after reset", GREAT if start is not None and start <= ready + 0.05 else MISS,
+                        "none" if start is None else f"at {start:.1f} s", f"by {ready} s", "", 0))
     if start is None:
         return f"Chase it: point your nose {where}, and boost for about {length}.", checks
     chase = [p for p in boosts if p[0] <= start + 0.5]
-    wrong = sum(off(p) for p in chase) / len(chase)
+    wrong = sum(off(p, aim) for p in chase) / len(chase)
     checks.append(Check("Nose to ball's path", GREAT if wrong <= 25 else OK if wrong <= 45 else MISS,
                         f"{wrong:.0f}° off", "under 25°", "", 0))
     if wrong > 45:
         return f"Your boost went the wrong way. Point your nose {where} first, then boost.", checks
-    if start > 0.35:
+    if start > ready + 0.05:
         return f"Boost sooner. You waited {start:.1f} seconds. Point your nose {where} right after the reset.", checks
     return f"Good chase, but too short. Hold boost for about {length}, with your nose {where}.", checks
 
@@ -602,7 +610,7 @@ MECHANICS = {
             "Drive in reverse, or start from a stop.",
             "Tap jump with the stick straight back.",
             "Tap jump again to backflip.",
-            "Push the stick fully forward right away, and hold it.",
+            "Just before you're upside down, push the stick fully forward and hold it.",
             "Air roll until you land on your wheels, facing the other way.",
         ],
     },
@@ -648,7 +656,7 @@ MECHANICS = {
         "source": "flight",
         "name": "45° flick",
         "steps": [
-            "Balance the ball on your car, just in front of the middle.",
+            "Balance the ball on your hood, slightly in front of the middle.",
             "Jump, and turn your car slightly to the right.",
             "Flip diagonally: back and to the left.",
             "Don't turn too far first, or it becomes a 90° flick.",
@@ -660,7 +668,7 @@ MECHANICS = {
         "source": "flight",
         "name": "90° flick",
         "steps": [
-            "Balance the ball on the middle of your car.",
+            "Balance the ball toward the front of your hood.",
             "Jump, and turn a quarter turn to the right.",
             "Side flip to the left. The ball goes left, fast.",
             "You can mirror it: turn left, then flip right.",
@@ -671,7 +679,7 @@ MECHANICS = {
         "source": "flight",
         "name": "180° flick",
         "steps": [
-            "Balance the ball on your car and jump.",
+            "Balance the ball slightly forward on your hood, in the middle, and jump.",
             "Turn all the way round while the ball stays above you.",
             "Backflip, so your nose swings up through the ball.",
             "It's slow to set up, so start it early.",
@@ -682,7 +690,7 @@ MECHANICS = {
         "source": "flight",
         "name": "Musty",
         "steps": [
-            "Balance the ball toward the front of your car and jump.",
+            "Let the ball roll toward your front bumper, then jump.",
             "Push the stick forward to tip your nose down, past straight down.",
             "Pull the stick back and press jump to backflip.",
             "If you flip before your nose is far enough down, you get a normal backflip.",

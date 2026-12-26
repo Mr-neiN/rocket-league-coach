@@ -1,6 +1,8 @@
 #include "approach.h"
 #include "flight.h"
+#include "guides.h"
 #include "reset_detector.h"
+#include "ring.h"
 #include "reset_follow.h"
 #include <cstdio>
 #include <functional>
@@ -96,7 +98,80 @@ static void flightTests() {
     CHECK(exact && last.size() < 130);
 }
 
+static void ringTests() {
+    const auto r = parseRing("ring 89 78 100 20");      // exactly what coach.pyw sends for a musty
+    CHECK(r && r->ahead == 89 && r->good(80, -19) && !r->good(70, 0) && !r->good(89, 25));
+    for (const char* bad : {"ring off", "", "ring 1 2 3", "ring 1 2 3 4 5", "ring nan 0 1 1", "ring 9999 0 1 1"})
+        CHECK(!parseRing(bad));
+    const auto l = parseList("list Ball: 78 cm\nFlip: straight back");
+    CHECK(l && l->size() == 2 && (*l)[1] == "Flip: straight back");
+    CHECK(parseList("list ") && parseList("list ")->empty() && !parseList("ring off"));
+    const auto p = ringPoints(1000, 2000, 1.5707963f, 90, 92);   // nose toward +y
+    float x = 0, y = 0;
+    for (const auto& q : p) { x += q[0] / RING_POINTS; y += q[1] / RING_POINTS; }
+    CHECK(std::fabs(x - 1000) < 0.1f && std::fabs(y - 2090) < 0.1f);
+    CHECK(std::fabs(std::hypot(p[7][0] - x, p[7][1] - y) - 92) < 0.1f);
+}
+
+static void guideTests() {
+    const auto g = parseGuide("guide turn 90 150 1");           // what coach.pyw sends for a musty
+    CHECK(g && g->kind == Guide::Turn && g->from == 90 && g->to == 150 && g->noseDown);
+    CHECK(parseGuide("guide aim")->kind == Guide::Aim && parseGuide("guide off")->kind == Guide::Off);
+    for (const char* bad : {"ring off", "guide", "guide turn 90", "guide turn 150 90 0", "guide turn nan 90 0"})
+        CHECK(!parseGuide(bad));
+
+    CHECK(std::fabs(turnedBy(170, -170) - 20) < 0.01f && std::fabs(turnedBy(0, 200) - 160) < 0.01f);
+    CHECK(std::fabs(noseDownBy(30, 30, -40) - 40) < 0.01f);
+    CHECK(std::fabs(noseDownBy(30, -150, -70) - 110) < 0.01f);  // past straight down the yaw reads reversed
+
+    TurnTracker t;
+    t.feed(4, false, false, 10, 0, true, false);
+    CHECK(!t.showing);
+    t.feed(0, true, false, 10, 0, true, false);
+    t.feed(0, true, false, 60, 0, false, false);
+    CHECK(t.showing && !t.flipped && std::fabs(t.value - 50) < 0.01f);
+    t.feed(0, true, true, 100, 0, false, false);
+    t.feed(0, true, true, 170, 0, false, false);
+    CHECK(t.flipped && std::fabs(t.value - 90) < 0.01f);        // held at the flip
+    t.feed(4, false, false, 170, 0, true, false);
+    t.feed(0, true, false, 170, 0, false, false);
+    CHECK(!t.showing);                                          // no ball on the car this time
+
+    // Boosting along the marker, after the time it takes to turn, must bring the car to the ball.
+    for (Vec3 drift : {Vec3{300, 0, 0}, Vec3{0, -250, 200}, Vec3{-300, 200, 100}}) {
+        const Vec3 gap{0, 0, 170};
+        const auto a = aimAfterReset(gap, drift, {1, 0, 0});
+        CHECK(a.has_value());
+        float nearest = 1e9f;
+        const float turn = turnTime(a->off / DEG);
+        for (float s = turn; s < 2; s += 0.01f) {
+            const float push = 0.5f * 1058 * (s - turn) * (s - turn);
+            const float x = gap.x + drift.x * s - a->direction.x * push, y = gap.y + drift.y * s - a->direction.y * push,
+                        z = gap.z + drift.z * s - a->direction.z * push;
+            nearest = std::min(nearest, std::sqrt(x * x + y * y + z * z));
+        }
+        CHECK(nearest <= 165);
+    }
+    CHECK(!aimAfterReset({0, 0, 150}, {20, 0, 0}, {1, 0, 0}));  // still close: just flip
+    CHECK(aimAfterReset({0, 0, 300}, {0, 0, 100}, {0, 0, 1})->off < 0.1f);
+
+    ResetDetector d;                                            // the marker shows from reset to flip
+    bool before = false, during = false, after = false;
+    for (int i = 0; i < 360; ++i) {
+        Tick k;
+        k.t = i / 120.0;
+        flight(k, 4, true, 2.6);
+        d.feed(k);
+        if (k.t < 1.95) before |= d.holding();
+        if (k.t > 2.1 && k.t < 2.55) during |= d.holding();
+        if (k.t > 2.65) after |= d.holding();
+    }
+    CHECK(!before && during && !after);
+}
+
 int main() {
+    guideTests();
+    ringTests();
     flightTests();
     approachTests();
     followTests();

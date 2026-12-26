@@ -1,5 +1,6 @@
 // BakkesMod plugin: watches your car in free play and custom training, and tells the
-// input coach window about flip resets. It only reads state; it never changes the game.
+// input coach window about them. It also draws guides: a ring and a gauge for
+// flicks, and an aim marker after a reset. It only reads state; it never changes the game.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #define _USE_MATH_DEFINES
@@ -12,20 +13,24 @@
 
 #include "bakkesmod/plugin/bakkesmodplugin.h"
 #include "bakkesmod/wrappers/arraywrapper.h"
+#include "bakkesmod/wrappers/canvaswrapper.h"
 #include "bakkesmod/wrappers/GameEvent/ServerWrapper.h"
 #include "bakkesmod/wrappers/GameObject/BallWrapper.h"
+#include "bakkesmod/wrappers/GameObject/CameraWrapper.h"
 #include "bakkesmod/wrappers/GameObject/CarWrapper.h"
 #include "bakkesmod/wrappers/GameObject/CarComponent/VehicleSimWrapper.h"
 #include "bakkesmod/wrappers/GameObject/CarComponent/WheelWrapper.h"
 
 #include "approach.h"
 #include "flight.h"
+#include "guides.h"
 #include "reset_detector.h"
 #include "reset_follow.h"
+#include "ring.h"
 
 static constexpr unsigned short COACH_PORT = 49731;
 // Bump v together with PLUGIN_VERSION in coach.pyw whenever the messages change.
-static const char* HELLO = "{\"type\":\"hello\",\"v\":7}";
+static const char* HELLO = "{\"type\":\"hello\",\"v\":10}";
 static const char* TICK = "Function TAGame.Car_TA.SetVehicleInput";
 
 static Vector upOf(Rotator r) {
@@ -60,6 +65,19 @@ public:
         to.sin_family = AF_INET;
         to.sin_port = htons(COACH_PORT);
         inet_pton(AF_INET, "127.0.0.1", &to.sin_addr);  // this PC only
+        // Listen on this PC only, and never wait: this runs inside the game.
+        sockaddr_in here = to;
+        here.sin_port = 0;
+        u_long nonBlocking = 1;
+        if (sock != INVALID_SOCKET) {
+            bind(sock, reinterpret_cast<sockaddr*>(&here), sizeof here);
+            ioctlsocket(sock, FIONBIO, &nonBlocking);
+        }
+        cvarManager->registerCvar("flipcoach_ring_size", "92", "Radius of the green flick ring. 0 hides it.", true,
+                                  true, 0, true, 300);
+        cvarManager->registerCvar("flipcoach_list", "1", "Show what a good shot needs. 0 hides it.", true, true, 0,
+                                  true, 1);
+        gameWrapper->RegisterDrawable([this](CanvasWrapper canvas) { draw(canvas); });
         gameWrapper->HookEventWithCallerPost<CarWrapper>(
             TICK, [this](CarWrapper car, void*, std::string) { onTick(car); });
         cvarManager->log("Flip coach loaded");
@@ -68,6 +86,7 @@ public:
 
     void onUnload() override {
         gameWrapper->UnhookEventPost(TICK);
+        gameWrapper->UnregisterDrawables();
         if (sock != INVALID_SOCKET) closesocket(sock);
         if (started) WSACleanup();
     }
@@ -76,6 +95,172 @@ private:
     void send(const std::string& text) {
         if (sock != INVALID_SOCKET)
             sendto(sock, text.c_str(), int(text.size()), 0, reinterpret_cast<sockaddr*>(&to), sizeof to);
+    }
+
+    // The coach answers every hello with where the ball should be for the open flick, if any.
+    void receive(double now) {
+        char text[512];
+        for (int i = 0; i < 8; ++i) {
+            sockaddr_in from{};
+            int size = sizeof from;
+            const int n = recvfrom(sock, text, sizeof text - 1, 0, reinterpret_cast<sockaddr*>(&from), &size);
+            if (n < 0 && WSAGetLastError() == WSAECONNRESET) continue;  // the coach isn't open
+            if (n < 0) break;
+            if (from.sin_port != to.sin_port) continue;
+            text[n] = 0;
+            if (auto lines = parseList(text)) needs = *lines;
+            else if (auto g = parseGuide(text)) guide = *g;
+            else if (std::string(text).rfind("ring", 0) == 0) ring = parseRing(text);
+            ringAt = now;
+        }
+        if (now - ringAt > 3) {  // the coach was closed
+            ring.reset();
+            needs.clear();
+            guide = Guide{};
+        }
+    }
+
+    static void write(CanvasWrapper& canvas, const std::string& text, float x, float y, float scale) {
+        const float half = canvas.GetStringSize(text, scale, scale).X / 2;
+        canvas.SetPosition(Vector2F{x - half, y});
+        canvas.DrawString(text, scale, scale, true);
+    }
+
+    // A bar from 0 to 180 degrees with the good part in green and a marker for where you are.
+    void drawTurn(CanvasWrapper& canvas) {
+        if (guide.kind != Guide::Turn || !turn.showing) return;
+        const Vector2 screen = canvas.GetSize();
+        const float scale = screen.Y / 720.0f, width = 360 * scale, height = 14 * scale;
+        const float left = (screen.X - width) / 2, top = screen.Y * 0.7f;
+        const float value = std::clamp(turn.value, 0.0f, 180.0f);
+        const bool good = turn.value >= guide.from && turn.value <= guide.to;
+        auto bar = [&](float from, float to, float grow, LinearColor color) {
+            canvas.SetColor(color);
+            canvas.SetPosition(Vector2F{left + width * from / 180, top - grow});
+            canvas.FillBox(Vector2F{width * (to - from) / 180, height + 2 * grow});
+        };
+        bar(0, 180, 3 * scale, LinearColor{0, 0, 0, 150});
+        bar(guide.from, guide.to, 0, LinearColor{40, 255, 110, good ? 255.0f : 110.0f});
+        bar(std::max(0.0f, value - 1), std::min(180.0f, value + 1), 6 * scale, LinearColor{255, 255, 255, 255});
+        const char* verb = guide.noseDown ? "Tip your nose down" : "Keep turning";
+        std::string text = good ? "FLIP" : turn.value < guide.from ? verb : "Too far";
+        if (turn.flipped) text = "Flipped at " + std::to_string(int(std::lround(turn.value))) + " degrees";
+        canvas.SetColor(good ? LinearColor{40, 255, 110, 255} : LinearColor{255, 255, 255, 255});
+        write(canvas, text, screen.X / 2.0f, top + height + 8 * scale, 1.4f * scale);
+    }
+
+    // A green ring where the nose should point to catch the ball, and a white dot where it points now.
+    void drawAim(CanvasWrapper& canvas) {
+        if (guide.kind != Guide::Aim || !detector.holding()) return;
+        CarWrapper car = gameWrapper->GetLocalCar();
+        ServerWrapper server = gameWrapper->GetCurrentGameState();
+        CameraWrapper camera = gameWrapper->GetCamera();
+        if (car.IsNull() || server.IsNull() || camera.IsNull()) return;
+        BallWrapper ball = server.GetBall();
+        if (ball.IsNull()) return;
+        const Vector a = car.GetLocation(), b = ball.GetLocation(), va = car.GetVelocity(), vb = ball.GetVelocity();
+        const Vector nose = forwardOf(car.GetRotation());
+        const auto aim = aimAfterReset({b.X - a.X, b.Y - a.Y, b.Z - a.Z}, {vb.X - va.X, vb.Y - va.Y, vb.Z - va.Z},
+                                       {nose.X, nose.Y, nose.Z});
+        if (!aim) return;
+
+        const Vector2 screen = canvas.GetSize();
+        const float scale = screen.Y / 720.0f, reach = std::max(aim->distance, 500.0f);
+        const Rotator view = camera.GetRotation();
+        const Vector eye = camera.GetLocation(), look = forwardOf(view), right = rightOf(view), up = upOf(view);
+        // Where a direction from the car lands on the screen. Off-screen spots are held at the edge.
+        auto place = [&](float x, float y, float z, bool& inside) {
+            const Vector p(a.X + x * reach, a.Y + y * reach, a.Z + z * reach);
+            const Vector d(p.X - eye.X, p.Y - eye.Y, p.Z - eye.Z);
+            const float margin = 60 * scale;
+            if (dot(d, look) > 10) {
+                const Vector2F s = canvas.ProjectF(p);
+                inside = s.X > margin && s.X < screen.X - margin && s.Y > margin && s.Y < screen.Y - margin;
+                if (inside) return s;
+            }
+            inside = false;
+            float sx = dot(d, right), sy = -dot(d, up);
+            const float halfX = screen.X / 2.0f - margin, halfY = screen.Y / 2.0f - margin;
+            const float grow = std::max({std::fabs(sx) / halfX, std::fabs(sy) / halfY, 0.001f});
+            return Vector2F{screen.X / 2.0f + sx / grow, screen.Y / 2.0f + sy / grow};
+        };
+        bool targetInside = false, noseInside = false;
+        const Vector2F target = place(aim->direction.x, aim->direction.y, aim->direction.z, targetInside);
+        const Vector2F dotAt = place(nose.X, nose.Y, nose.Z, noseInside);
+        const bool good = aim->off <= 20;
+
+        canvas.SetColor(LinearColor{255, 255, 255, 120});
+        canvas.DrawLine(dotAt, target, 2 * scale);
+        canvas.SetColor(LinearColor{40, 255, 110, 255});
+        const float radius = 32 * scale;
+        for (int i = 0; i < 32; ++i) {
+            const float p = 6.2831853f * i / 32, q = 6.2831853f * (i + 1) / 32;
+            canvas.DrawLine(Vector2F{target.X + radius * std::cos(p), target.Y + radius * std::sin(p)},
+                            Vector2F{target.X + radius * std::cos(q), target.Y + radius * std::sin(q)},
+                            (good ? 6 : 3) * scale);
+        }
+        write(canvas, good ? "BOOST" : "Nose here", target.X, target.Y + radius + 4 * scale, 1.4f * scale);
+        const float half = 5 * scale;
+        canvas.SetColor(LinearColor{255, 255, 255, 255});
+        canvas.SetPosition(Vector2F{dotAt.X - half, dotAt.Y - half});
+        canvas.FillBox(Vector2F{2 * half, 2 * half});
+    }
+
+    void drawList(CanvasWrapper& canvas) {
+        CVarWrapper show = cvarManager->getCvar("flipcoach_list");
+        if (needs.empty() || !show || !show.getBoolValue()) return;
+        const Vector2 screen = canvas.GetSize();
+        const float scale = screen.Y / 720.0f, row = 20 * scale, left = screen.X * 0.02f, top = screen.Y * 0.3f;
+        float width = canvas.GetStringSize("For a good shot", scale, scale).X;
+        for (const auto& line : needs) width = std::max(width, canvas.GetStringSize(line, scale, scale).X);
+        canvas.SetColor(LinearColor{0, 0, 0, 150});
+        canvas.SetPosition(Vector2F{left - 8 * scale, top - 6 * scale});
+        canvas.FillBox(Vector2F{width + 16 * scale, row * (needs.size() + 1) + 12 * scale});
+        canvas.SetColor(LinearColor{40, 255, 110, 255});
+        canvas.SetPosition(Vector2F{left, top});
+        canvas.DrawString("For a good shot", scale, scale);
+        canvas.SetColor(LinearColor{255, 255, 255, 255});
+        for (size_t i = 0; i < needs.size(); ++i) {
+            canvas.SetPosition(Vector2F{left, top + row * (i + 1)});
+            canvas.DrawString(needs[i], scale, scale);
+        }
+    }
+
+    void draw(CanvasWrapper canvas) {
+        if (gameWrapper->IsInFreeplay() || gameWrapper->IsInCustomTraining()) {
+            drawList(canvas);
+            drawTurn(canvas);
+            drawAim(canvas);
+        }
+        if (!ring || !(gameWrapper->IsInFreeplay() || gameWrapper->IsInCustomTraining())) return;
+        CarWrapper car = gameWrapper->GetLocalCar();
+        ServerWrapper server = gameWrapper->GetCurrentGameState();
+        CameraWrapper camera = gameWrapper->GetCamera();
+        CVarWrapper size = cvarManager->getCvar("flipcoach_ring_size");
+        if (car.IsNull() || server.IsNull() || camera.IsNull() || !size) return;
+        BallWrapper ball = server.GetBall();
+        const float radius = size.getFloatValue();
+        // Only while driving on the floor: the spot matters at the moment you jump.
+        if (ball.IsNull() || radius <= 0 || !car.IsOnGround() || upOf(car.GetRotation()).Z < 0.95f) return;
+
+        const Vector a = car.GetLocation(), b = ball.GetLocation();
+        const float yaw = float(car.GetRotation().Yaw * M_PI / 32768.0);
+        const float dx = b.X - a.X, dy = b.Y - a.Y, c = std::cos(yaw), s = std::sin(yaw);
+        if (std::hypot(dx, dy) > 1000) return;
+        const bool good = ring->good(dx * c + dy * s, -dx * s + dy * c);
+
+        const Vector eye = camera.GetLocation(), look = forwardOf(camera.GetRotation());
+        const auto points = ringPoints(a.X, a.Y, yaw, ring->ahead, radius);
+        canvas.SetColor(LinearColor{40, 255, 110, good ? 255.0f : 190.0f});
+        for (int i = 0; i < RING_POINTS; ++i) {
+            const auto &p = points[i], &q = points[(i + 1) % RING_POINTS];
+            const Vector from(p[0], p[1], a.Z - 15), to3(q[0], q[1], a.Z - 15);
+            // Anything behind the camera would be drawn mirrored on the screen.
+            if (dot(Vector(from.X - eye.X, from.Y - eye.Y, from.Z - eye.Z), look) < 10 ||
+                dot(Vector(to3.X - eye.X, to3.Y - eye.Y, to3.Z - eye.Z), look) < 10)
+                continue;
+            canvas.DrawLine(canvas.ProjectF(from), canvas.ProjectF(to3), good ? 6.0f : 3.0f);
+        }
     }
 
     void onTick(CarWrapper car) {
@@ -127,6 +312,7 @@ private:
             lastHello = k.t;
             send(HELLO);
         }
+        receive(k.t);
         ApproachTick step;
         step.t = k.t;
         step.angle = k.angle;
@@ -155,6 +341,8 @@ private:
         air.stickRight = in.DodgeStrafe;
         air.boosting = in.HoldingBoost || in.ActivateBoost;
         if (auto done = flights.feed(air)) report(*done);
+        turn.feed(k.worldWheels, k.jumped, k.doubleJumped || k.dodging, air.yaw, air.pitch, k.ballDistance < 300,
+                  guide.noseDown);
 
         const FollowTick now2 = followTick(car, k.t, a, b, va, vb);
         if (auto e = detector.feed(k)) {
@@ -260,9 +448,14 @@ private:
     ResetFollow follow;
     FlightRecorder flights;
     double lastHello = 0;
+    std::optional<RingTarget> ring;
+    std::vector<std::string> needs;
+    Guide guide;
+    TurnTracker turn;
+    double ringAt = 0;
     bool started = false;
     SOCKET sock = INVALID_SOCKET;
     sockaddr_in to{};
 };
 
-BAKKESMOD_PLUGIN(FlipCoach, "Flip coach", "0.7", PLUGINTYPE_FREEPLAY | PLUGINTYPE_CUSTOM_TRAINING)
+BAKKESMOD_PLUGIN(FlipCoach, "Flip coach", "0.10", PLUGINTYPE_FREEPLAY | PLUGINTYPE_CUSTOM_TRAINING)
