@@ -1,0 +1,10 @@
+# Your own tries and settings
+history.jsonl
+raw.jsonl
+settings.json
+
+# Build output and the BakkesMod SDK
+plugin/build/
+plugin/BakkesModSDK/
+__pycache__/
+*.pyc

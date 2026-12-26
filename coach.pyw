@@ -1,0 +1,634 @@
+"""Rocket League input coach. Double-click to run."""
+import ctypes
+import json
+import queue
+import socket
+import subprocess
+import threading
+import time
+import tkinter as tk
+import winsound
+from pathlib import Path
+
+import pads
+import replay
+from engine import (DEFAULT_BINDINGS, FOLDERS, GREAT, INFO, MECHANICS, MISS, OK, ROLL_SIDES, TARGETS, Tracker, _roll_dir, grade,
+                    advise_follow, grade_flipreset)
+
+from flights import grade_flight
+
+HERE = Path(__file__).resolve().parent
+SETTINGS = HERE / "settings.json"
+HISTORY = HERE / "history.jsonl"  # one graded result per line
+RAW = HERE / "raw.jsonl"          # what each result was graded from, so it can be regraded
+PLUGIN_VERSION = 7     # must match HELLO in plugin/FlipCoach.cpp
+PLUGIN_PORT = 49731  # must match COACH_PORT in plugin/FlipCoach.cpp
+
+BG, PANEL, LINE = "#12161d", "#1b212b", "#2d3644"
+TEXT, DIM, ACCENT = "#eef1f5", "#98a3b3", "#4d9bff"
+COLOR = {GREAT: "#4fd18b", OK: "#f2b84b", MISS: "#f3726b", INFO: DIM}
+WORD = {GREAT: "Good", OK: "Close", MISS: "Miss", INFO: ""}
+ACTIONS = [("jump", "Jump"), ("boost", "Boost"), ("airroll", "Air roll"),
+           ("airroll_left", "Air roll left"), ("airroll_right", "Air roll right")]
+FONT = "Segoe UI"
+
+
+def load_settings():
+    s = {"bindings": dict(DEFAULT_BINDINGS), "mechanic": "speedflip", "sound": True,
+         "voice": True, "on_top": True, "dodge_deadzone": 0.5, "roll_side": "left", "last_open": {}}
+    try:
+        saved = json.loads(SETTINGS.read_text("utf-8"))
+        s["bindings"].update(saved.pop("bindings", {}))
+        s.update(saved)
+    except (OSError, ValueError):
+        pass
+    if s["mechanic"] not in MECHANICS:
+        s["mechanic"] = "speedflip"
+    if s["roll_side"] not in ROLL_SIDES:
+        s["roll_side"] = "left"
+    return s
+
+
+def load_history():
+    out = {m: [] for m in MECHANICS}
+    try:
+        for line in HISTORY.read_text("utf-8").splitlines():
+            row = json.loads(line)
+            out[row["mechanic"]].append(row)
+    except (OSError, ValueError, KeyError):
+        pass
+    return out
+
+
+def load_raw():
+    try:
+        return [json.loads(line) for line in RAW.read_text("utf-8").splitlines()]
+    except (OSError, ValueError):
+        return []
+
+
+def append(path, row):
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def compact_inputs(attempt):
+    """[ms since first jump, stick x, stick y, buttons], keeping only samples that changed."""
+    out = []
+    for s in attempt.samples:
+        row = [round((s.t - attempt.jump_t) * 1000), round(s.x, 2), round(s.y, 2), " ".join(sorted(s.buttons))]
+        if not out or row[1:] != out[-1][1:]:
+            out.append(row)
+    return out
+
+
+class Voice:
+    """Speaks through Windows' built-in English voice, if there is one."""
+
+    SCRIPT = ("Add-Type -AssemblyName System.Speech;"
+              "$s=New-Object System.Speech.Synthesis.SpeechSynthesizer;"
+              "$v=$s.GetInstalledVoices()|?{$_.Enabled -and $_.VoiceInfo.Culture.Name -like 'en*'}"
+              "|select -First 1;"
+              "if(-not $v){'none';exit};$s.SelectVoice($v.VoiceInfo.Name);$s.Rate=2;'ready';"
+              "while($null -ne ($l=[Console]::In.ReadLine())){$s.SpeakAsyncCancelAll();"
+              "[void]$s.SpeakAsync($l)}")
+
+    def __init__(self):
+        self.state = "starting"
+        self.proc = None
+        threading.Thread(target=self._start, daemon=True).start()
+
+    def _start(self):
+        try:
+            self.proc = subprocess.Popen(
+                ["powershell", "-NoProfile", "-Command", self.SCRIPT], text=True,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW)
+            self.state = self.proc.stdout.readline().strip() or "none"
+        except OSError:
+            self.state = "none"
+
+    def say(self, text):
+        if self.state == "ready":
+            try:
+                self.proc.stdin.write(text + "\n")
+                self.proc.stdin.flush()
+            except OSError:
+                self.state = "none"
+
+    def close(self):
+        if self.proc:
+            self.proc.kill()
+
+
+class App:
+    def __init__(self, root, start_reader=True):
+        self.root = root
+        self.s = load_settings()
+        self.history = load_history()
+        self.raw = load_raw()
+        for row in self.history["flipreset"]:  # early tries were scored by rules that were wrong
+            row["score"] = replay.rebuild(row, self.raw).score
+        self.view = None  # which past try is open; None means the latest
+        self.events = queue.SimpleQueue()
+        self.tracker = Tracker(self.s["bindings"])
+        self.live = None
+        self.prev_buttons = frozenset()
+        self.pad_name = None
+        self.plugin_seen = None  # when the plugin last said hello
+        self.plugin_on = False
+        self.plugin_old = False
+        self.last = None
+        self.rebinding = None
+        self.dialog = None
+        self.voice = Voice()
+        self.k = root.winfo_fpixels("1i") / 96
+        self._build()
+        self.show_mechanic(self.s["mechanic"])
+        threading.Thread(target=self.listen, daemon=True).start()
+        if start_reader:
+            pads.Reader(self.on_sample, lambda n: self.events.put(("pad", n))).start()
+        self.tick()
+
+    def px(self, n):
+        return round(n * self.k)
+
+    # --- controller thread ---------------------------------------------------
+    def on_sample(self, s):
+        self.live = s
+        for name in s.buttons - self.prev_buttons:
+            self.events.put(("press", name))
+        self.prev_buttons = s.buttons
+        attempt = self.tracker.feed(s)
+        if attempt:
+            self.events.put(("attempt", attempt))
+
+    def listen(self):
+        """Receives messages from the BakkesMod plugin on this PC."""
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.bind(("127.0.0.1", PLUGIN_PORT))
+        except OSError:
+            return  # another coach window has it
+        while True:
+            try:
+                self.events.put(("plugin", json.loads(sock.recv(65535))))
+            except (OSError, ValueError):
+                pass
+
+    # --- layout --------------------------------------------------------------
+    def label(self, parent, text="", size=10, color=TEXT, bold=False, **kw):
+        return tk.Label(parent, text=text, bg=parent["bg"], fg=color, anchor="w", justify="left",
+                        font=(FONT, size, "bold" if bold else "normal"), **kw)
+
+    def button(self, parent, text, command):
+        b = tk.Button(parent, text=text, command=command, bg=PANEL, fg=TEXT, relief="flat", bd=0,
+                      activebackground=LINE, activeforeground=TEXT, font=(FONT, 10),
+                      padx=self.px(12), pady=self.px(6), cursor="hand2",
+                      highlightthickness=self.px(1), highlightbackground=BG, highlightcolor=ACCENT)
+        return b
+
+    def _build(self):
+        root, px = self.root, self.px
+        root.title("Rocket League input coach")
+        root.configure(bg=BG)
+        root.geometry(f"{px(590)}x{px(735)}")
+        root.minsize(px(580), px(700))
+        root.attributes("-topmost", self.s["on_top"])
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        main = tk.Frame(root, bg=BG, padx=px(18), pady=px(14))
+        main.pack(fill="both", expand=True)
+
+        top = tk.Frame(main, bg=BG)
+        top.pack(fill="x")
+        self.folders, self.tabs = {}, {}
+        for name in FOLDERS:
+            b = self.button(top, name, lambda n=name: self.open_folder(n))
+            b.pack(side="left", padx=(0, px(6)))
+            self.folders[name] = b
+        shelf = tk.Frame(main, bg=BG)
+        shelf.pack(fill="x", pady=(px(8), 0))
+        for key, m in MECHANICS.items():
+            b = self.button(shelf, m["name"], lambda k=key: self.show_mechanic(k))
+            b.config(padx=px(8), pady=px(4))
+            self.tabs[key] = b
+        self.pad_label = self.label(top, "No controller", 9, DIM)
+        self.pad_label.pack(side="right")
+
+        foot = tk.Frame(main, bg=BG)
+        foot.pack(side="bottom", fill="x", pady=(px(10), 0))
+        self.button(foot, "Buttons", self.open_bindings).pack(side="left")
+        self.toggles = {}
+        for key, name in (("sound", "Sound"), ("voice", "Voice"), ("on_top", "Stay on top")):
+            b = self.button(foot, name, lambda k=key: self.toggle(k))
+            b.config(padx=px(8))
+            b.pack(side="left", padx=(px(6), 0))
+            self.toggles[key] = (b, name)
+        self.paint_toggles()
+
+        sides = self.sides = tk.Frame(main, bg=BG)
+        sides.pack(side="bottom", fill="x", pady=(px(10), 0))
+        self.label(sides, "Air roll", 10, DIM).pack(side="left", padx=(0, px(10)))
+        self.side_buttons = {}
+        for side in ROLL_SIDES:
+            b = self.button(sides, side.capitalize(), lambda v=side: self.set_roll_side(v))
+            b.pack(side="left", padx=(0, px(6)))
+            self.side_buttons[side] = b
+        self.paint_sides()
+
+        trend = self.trend_box = tk.Frame(main, bg=BG)
+        trend.pack(side="bottom", fill="x", pady=(px(12), 0))
+        nav = tk.Frame(trend, bg=BG)
+        nav.pack(fill="x")
+        self.newer = self.button(nav, "Newer", lambda: self.step(1))
+        self.older = self.button(nav, "Older", lambda: self.step(-1))
+        for b in (self.newer, self.older):
+            b.config(font=(FONT, 9), padx=px(8), pady=px(2), disabledforeground=LINE)
+            b.pack(side="right", padx=(px(6), 0))
+        self.trend_label = self.label(nav, "", 9, DIM)
+        self.trend_label.pack(side="left", fill="x", expand=True)
+        root.bind("<Left>", lambda e: self.step(-1))
+        root.bind("<Right>", lambda e: self.step(1))
+        self.trend = tk.Canvas(trend, bg=BG, height=px(44), highlightthickness=0)
+        self.trend.pack(fill="x", pady=(px(4), 0))
+        self.trend.config(cursor="hand2")
+        self.trend.bind("<Button-1>", self.click_bar)
+
+        head = tk.Frame(main, bg=BG)
+        head.pack(fill="x", pady=(px(16), px(10)))
+        self.score = self.label(head, "", 34, bold=True)
+        self.headline = self.label(head, "", 13, wraplength=px(290))
+        self.score.pack(side="left", padx=(0, px(14)))
+        self.headline.pack(side="left", fill="x", expand=True)
+
+        self.body = tk.Frame(main, bg=BG)
+        self.body.pack(fill="both", expand=True)
+        for c in (self.trend,):
+            c.bind("<Configure>", lambda e: self.draw_trend())
+
+    def paint_toggles(self):
+        for key, (b, name) in self.toggles.items():
+            on = self.s[key]
+            b.config(text=f"{name} {'on' if on else 'off'}", fg=TEXT if on else DIM)
+
+    def paint_sides(self):
+        for side, b in self.side_buttons.items():
+            on = side == self.s["roll_side"]
+            b.config(bg=ACCENT if on else PANEL, fg="#0b1016" if on else TEXT)
+
+    def set_roll_side(self, side):
+        self.s["roll_side"] = side
+        self.paint_sides()
+        self.save()
+
+    def toggle(self, key):
+        self.s[key] = not self.s[key]
+        if key == "on_top":
+            self.root.attributes("-topmost", self.s[key])
+        self.paint_toggles()
+        self.save()
+
+    def save(self):
+        SETTINGS.write_text(json.dumps(self.s, indent=2), "utf-8")
+
+    # --- content -------------------------------------------------------------
+    def open_folder(self, name):
+        inside = [k for k, m in MECHANICS.items() if m["folder"] == name]
+        self.show_mechanic(self.s["last_open"].get(name, inside[0]))
+
+    def show_mechanic(self, key):
+        self.s["mechanic"] = key
+        folder = MECHANICS[key]["folder"]
+        self.s["last_open"][folder] = key
+        for name, b in self.folders.items():
+            b.config(bg=TEXT if name == folder else PANEL, fg=BG if name == folder else TEXT)
+        for b in self.tabs.values():
+            b.pack_forget()
+        for k, m in MECHANICS.items():
+            if m["folder"] == folder:
+                self.tabs[k].pack(side="left", padx=(0, self.px(6)))
+        self.save()
+        self.last = None
+        self.view = None
+        for k, b in self.tabs.items():
+            b.config(bg=ACCENT if k == key else PANEL, fg="#0b1016" if k == key else TEXT)
+        self.score.pack_forget()
+        self.show_prompt()
+        if key not in ("speedflip", "halfflip"):  # no air roll to grade
+            self.sides.pack_forget()
+        else:
+            self.sides.pack(side="bottom", fill="x", pady=(self.px(10), 0), before=self.trend_box)
+        self.show_steps()
+        self.draw_trend()
+
+    def show_prompt(self):
+        text = "Try one in free play."
+        if MECHANICS[self.s["mechanic"]]["source"] != "controller":
+            text = ("Plugin connected. Try one in free play." if self.plugin_on
+                    else "Waiting for the BakkesMod plugin.")
+            if self.plugin_on and self.plugin_old:
+                text = "The game is running an old plugin. Restart Rocket League to update it."
+        self.headline.config(text=text, fg=TEXT)
+
+    def clear_body(self):
+        for child in self.body.winfo_children():
+            child.destroy()
+
+    def show_steps(self):
+        self.clear_body()
+        self.body.columnconfigure(0, weight=0)
+        self.body.columnconfigure(1, weight=1)
+        for i, step in enumerate(MECHANICS[self.s["mechanic"]]["steps"]):
+            self.label(self.body, str(i + 1), 11, ACCENT, True).grid(
+                row=i, column=0, sticky="nw", padx=(0, self.px(12)), pady=self.px(6))
+            self.label(self.body, step, 11, wraplength=self.px(360)).grid(
+                row=i, column=1, sticky="w", pady=self.px(6))
+
+    def show_result(self, r):
+        px = self.px
+        self.clear_body()
+        self.body.columnconfigure(0, weight=1)
+        self.body.columnconfigure(1, weight=0)
+        for i, c in enumerate(r.checks):
+            self.label(self.body, c.name, 11).grid(row=i, column=0, sticky="w", pady=px(3))
+            cell = tk.Frame(self.body, bg=BG)
+            cell.grid(row=i, column=1, sticky="e")
+            self.label(cell, c.value, 11, bold=True).pack(side="left")
+            self.label(cell, WORD[c.grade], 10, COLOR[c.grade], True, width=6).pack(
+                side="left", padx=(px(10), 0))
+            self.label(self.body, c.target, 9, DIM).grid(row=i, column=2, sticky="w", padx=(px(4), 0))
+        if r.attempt is None:
+            return
+        self.timeline = tk.Canvas(self.body, bg=PANEL, height=px(150), highlightthickness=0)
+        self.timeline.grid(row=len(r.checks), column=0, columnspan=3, sticky="ew", pady=(px(12), 0))
+        self.timeline.bind("<Configure>", lambda e: self.draw_timeline(r))
+
+    def draw_timeline(self, r):
+        c, a, px, b = self.timeline, r.attempt, self.px, self.s["bindings"]
+        c.delete("all")
+        width, left, right = c.winfo_width(), px(70), px(12)
+        t0, t1 = a.jump_t - 0.03, a.samples[-1].t
+        X = lambda t: left + (t - t0) / (t1 - t0) * (width - left - right)
+        top, bottom = px(26), px(86)
+        Y = lambda v: (top + bottom) / 2 - v * (bottom - top) / 2
+        small = (FONT, 8)
+
+        aerial, targets = r.mechanic == "fastaerial", TARGETS[r.mechanic]
+        if aerial:
+            z0, z1 = (a.jump_t + targets[k][0] / 1000 for k in ("hold", "gap"))
+        else:
+            z0, z1 = a.dodge_t, a.dodge_t + targets["cancel"][0] / 1000
+        c.create_rectangle(X(z0), top, X(z1), bottom, fill="#24473a", outline="")
+        c.create_text(X(z0), px(13), text="Jump again in here" if aerial else "Cancel in here", fill=COLOR[GREAT], font=small, anchor="w")
+        c.create_line(left, Y(0), width - right, Y(0), fill=LINE)
+        for text, v in (("forward", 0.85), ("Stick", 0), ("back", -0.85)):
+            c.create_text(px(10), Y(v), text=text, fill=TEXT if v == 0 else DIM, font=small, anchor="w")
+        points = [p for s in a.samples for p in (X(s.t), Y(max(-1, min(1, s.y))))]
+        c.create_line(*points, fill=ACCENT, width=px(2))
+
+        rows = (("Jump", lambda s: b["jump"] in s.buttons, TEXT),
+                ("Boost", lambda s: b["boost"] in s.buttons, COLOR[OK]) if aerial else
+                ("Air roll", lambda s: _roll_dir(s, b) != 0, "#c08bff"))
+        for i, (name, test, color) in enumerate(rows):
+            y = px(108 + i * 22)
+            c.create_text(px(10), y, text=name, fill=TEXT, font=small, anchor="w")
+            c.create_line(left, y, width - right, y, fill=LINE)
+            start = None
+            for s in a.samples + [None]:
+                on = s is not None and test(s)
+                if on and start is None:
+                    start = s.t
+                elif not on and start is not None:
+                    end = s.t if s else t1
+                    c.create_rectangle(X(start), y - px(5), X(end), y + px(5), fill=color, outline="")
+                    start = None
+
+    # --- past tries ----------------------------------------------------------
+    def page(self):
+        """The index of the first bar shown: the 20 that include the open try."""
+        n = len(self.history[self.s["mechanic"]])
+        newest = max(0, n - 20)
+        return newest if self.view is None or self.view >= newest else self.view // 20 * 20
+
+    def step(self, by):
+        n = len(self.history[self.s["mechanic"]])
+        if self.view is not None:
+            self.open_try(self.view + by)
+        elif by < 0:
+            self.open_try(n - 2 if self.last else n - 1)
+
+    def click_bar(self, event):
+        self.open_try(self.page() + int(event.x // (self.trend.winfo_width() / 20)))
+
+    def open_try(self, i):
+        rows = self.history[self.s["mechanic"]]
+        if not 0 <= i < len(rows):
+            return
+        self.view = i
+        self.show_score(replay.rebuild(rows[i], self.raw, self.s["dodge_deadzone"]))
+        self.draw_trend()
+
+    def draw_trend(self):
+        c, px = self.trend, self.px
+        c.delete("all")
+        every, first = self.history[self.s["mechanic"]], self.page()
+        rows = every[first:first + 20]
+        at = self.view if self.view is not None else len(every) - bool(self.last)
+        self.older.config(state="normal" if at > 0 else "disabled")
+        self.newer.config(state="normal" if self.view is not None and at < len(every) - 1 else "disabled")
+        if not rows:
+            self.trend_label.config(text="Your last 20 attempts will show here.")
+            return
+        ten = every[-10:]
+        clean = sum(row["score"] >= 80 for row in ten)
+        text = f"Clean (80+): {clean} of last {len(ten)}"
+        cancels = sorted(row["cancel_ms"] for row in ten if row["cancel_ms"] is not None)
+        if cancels:
+            text += f"     Typical cancel: {cancels[len(cancels) // 2]} ms"
+        if self.s["mechanic"] == "flipreset":
+            got = sum(row["checks"]["Flip reset"][1] == GREAT for row in ten)
+            text = f"Resets: {got} of last {len(ten)} touches"
+        if self.view is not None:
+            when = time.strftime("%d.%m. %H:%M", time.localtime(every[self.view]["time"]))
+            text = f"Try {self.view + 1} of {len(every)}, {when}"
+        self.trend_label.config(text=text)
+        h, step = px(44), c.winfo_width() / 20
+        for i, row in enumerate(rows):
+            v = row["score"]
+            color = COLOR[GREAT if v >= 80 else OK if v >= 50 else MISS]
+            c.create_rectangle(i * step, h - max(px(3), h * v / 100), (i + 1) * step - px(4), h,
+                               fill=color, outline="")
+            if first + i == self.view:
+                c.create_rectangle(i * step + 1, 1, (i + 1) * step - px(4), h - 1, outline=TEXT, width=px(2))
+
+    # --- events --------------------------------------------------------------
+    def tick(self):
+        while not self.events.empty():
+            kind, value = self.events.get()
+            if kind == "pad":
+                self.pad_name = value
+                self.pad_label.config(text=value if value else "No controller",
+                                      fg=DIM if value else COLOR[MISS])
+            elif kind == "press" and self.rebinding:
+                self.finish_rebind(value)
+            elif kind == "attempt" and not self.dialog:
+                self.on_attempt(value)
+            elif kind == "plugin":
+                self.on_plugin(value)
+        if self.plugin_on and time.monotonic() - self.plugin_seen > 5:
+            self.set_plugin(False)
+        self.root.after(15, self.tick)
+
+    def on_attempt(self, attempt):
+        mechanic = self.s["mechanic"]
+        if MECHANICS[mechanic]["source"] != "controller":
+            return
+        r = grade(mechanic, attempt, self.s["bindings"], self.s["dodge_deadzone"],
+                  self.s["roll_side"])
+        if not r.counted:
+            # Leave the last graded attempt on screen; just say why this one was skipped.
+            if self.last is None:
+                self.headline.config(text=r.headline, fg=DIM)
+            return
+        self.record(r)
+
+    def set_plugin(self, on):
+        self.plugin_on = on
+        if MECHANICS[self.s["mechanic"]]["source"] != "controller" and self.last is None:
+            self.show_prompt()
+
+    def on_plugin(self, e):
+        self.plugin_seen = time.monotonic()
+        if e["type"] == "hello":
+            old = e.get("v", 0) < PLUGIN_VERSION
+            if old != self.plugin_old or not self.plugin_on:
+                self.plugin_old = old
+                self.set_plugin(True)
+        if e["type"] not in ("hello", "flight"):
+            self.raw.append({"time": round(time.time()), "source": "plugin", "event": e})
+            append(RAW, self.raw[-1])
+        mechanic = self.s["mechanic"]
+        if e["type"] == "flight" and MECHANICS[mechanic]["source"] == "flight" and not self.dialog:
+            r = grade_flight(mechanic, e["points"])
+            if r.counted:
+                self.record(r)
+                self.raw.append({"time": self.history[mechanic][-1]["time"], "source": "plugin", "event": e})
+                append(RAW, self.raw[-1])
+            elif self.last is None:
+                self.headline.config(text=r.headline, fg=DIM)
+            return
+        if mechanic != "flipreset" or self.dialog:
+            return
+        if e["type"] == "touch":
+            self.record(grade_flipreset(e))
+        elif self.last is not None and self.view is None and e["type"] == "used":
+            self.headline.config(text=f"{self.last.headline}\nFlipped {e['seconds']:.1f} s after the reset.")
+        elif self.last is not None and e["type"] == "follow":
+            tip, checks = advise_follow(e)
+            self.last = self.last._replace(headline=tip, checks=self.last.checks + checks)
+            if self.view is None:  # don't replace a past try the player has opened
+                self.show_score(self.last)
+            if self.s["voice"]:
+                self.voice.say(tip)
+
+    def record(self, r):
+        mechanic = r.mechanic
+        self.last = r
+        row = {"time": round(time.time()), "mechanic": mechanic, "score": r.score,
+               "cancel_ms": r.cancel_ms, "checks": {c.name: [c.value, c.grade] for c in r.checks}}
+        self.history[mechanic].append(row)
+        append(HISTORY, row)
+        if r.attempt is not None:
+            self.raw.append({"time": row["time"], "source": "controller", "mechanic": mechanic,
+                             "bindings": dict(self.s["bindings"]), "roll_side": self.s["roll_side"],
+                             "inputs": compact_inputs(r.attempt)})
+            append(RAW, self.raw[-1])
+        self.view = None
+        level = self.show_score(r)
+        self.draw_trend()
+        if self.s["sound"]:
+            tone = {GREAT: 1040, OK: 660, MISS: 330}[level]
+            threading.Thread(target=winsound.Beep, args=(tone, 110), daemon=True).start()
+        if self.s["voice"]:
+            self.voice.say(r.headline.replace(" ms", " milliseconds"))
+
+    def show_score(self, r):
+        level = GREAT if r.score >= 80 else OK if r.score >= 50 else MISS
+        self.score.config(text=str(r.score), fg=COLOR[level])
+        self.score.pack(side="left", padx=(0, self.px(14)), before=self.headline)
+        self.headline.config(text=r.headline, fg=TEXT)
+        self.show_result(r)
+        return level
+
+    # --- button settings -----------------------------------------------------
+    def button_name(self, key):
+        names = pads.XBOX_NAMES if (self.pad_name or "").startswith("Xbox") else pads.PS_NAMES
+        return names.get(key, "Not set")
+
+    def open_bindings(self):
+        if self.dialog:
+            self.dialog.lift()
+            return
+        px = self.px
+        d = self.dialog = tk.Toplevel(self.root, bg=BG, padx=px(18), pady=px(16))
+        d.title("Buttons")
+        d.transient(self.root)
+        d.attributes("-topmost", self.s["on_top"])
+        d.geometry(f"+{self.root.winfo_x() + px(30)}+{self.root.winfo_y() + px(90)}")
+        d.protocol("WM_DELETE_WINDOW", self.close_bindings)
+        self.label(d, "Match these to your Rocket League controls.\nClick one, then press the button "
+                      "on your controller.", 10, DIM).grid(row=0, column=0, columnspan=3, sticky="w",
+                                                          pady=(0, px(10)))
+        self.bind_buttons = {}
+        for i, (key, name) in enumerate(ACTIONS, 1):
+            self.label(d, name, 11).grid(row=i, column=0, sticky="w", pady=px(4))
+            b = self.button(d, "", lambda k=key: self.start_rebind(k))
+            b.config(width=16)
+            b.grid(row=i, column=1, padx=px(10))
+            self.bind_buttons[key] = b
+            if key.startswith("airroll"):
+                self.button(d, "Clear", lambda k=key: self.set_binding(k, None)).grid(row=i, column=2)
+        self.button(d, "Done", self.close_bindings).grid(row=9, column=0, sticky="w", pady=(px(12), 0))
+        self.paint_bindings()
+
+    def paint_bindings(self):
+        for key, b in self.bind_buttons.items():
+            waiting = key == self.rebinding
+            b.config(text="Press a button" if waiting else self.button_name(self.s["bindings"][key]),
+                     fg=ACCENT if waiting else TEXT)
+
+    def start_rebind(self, key):
+        self.rebinding = key
+        self.paint_bindings()
+
+    def finish_rebind(self, name):
+        self.set_binding(self.rebinding, name)
+
+    def set_binding(self, key, name):
+        self.s["bindings"][key] = name
+        self.rebinding = None
+        self.paint_bindings()
+        self.save()
+
+    def close_bindings(self):
+        self.rebinding = None
+        self.dialog.destroy()
+        self.dialog = None
+
+    def close(self):
+        self.voice.close()
+        self.root.destroy()
+
+
+def main():
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except OSError:
+        pass
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
