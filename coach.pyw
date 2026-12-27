@@ -12,6 +12,7 @@ import winsound
 from pathlib import Path
 
 import pads
+import plan
 import replay
 from engine import (DEFAULT_BINDINGS, FOLDERS, GREAT, INFO, MECHANICS, MISS, OK, ROLL_SIDES, TARGETS, Tracker, _roll_dir, grade,
                     advise_follow, grade_flipreset)
@@ -40,7 +41,7 @@ FONT = "Segoe UI"
 
 def load_settings():
     s = {"bindings": dict(DEFAULT_BINDINGS), "mechanic": "speedflip", "sound": True,
-         "voice": True, "on_top": True, "dodge_deadzone": 0.5, "roll_side": "left", "last_open": {}, "ring": True,
+         "voice": True, "on_top": True, "dodge_deadzone": 0.5, "roll_side": "left", "last_open": {}, "ring": True, "plan": None,
          "auto_open": True}
     try:
         saved = json.loads(SETTINGS.read_text("utf-8"))
@@ -179,6 +180,9 @@ class App:
         self.plugin_old = False
         self.plugin_v = 0
         self.watcher = Watcher()
+        self.today = None        # "plan" or "progress" while the Today folder is open
+        self.following = False   # working through the plan, moving on by itself
+        self.moving_on = None
         self.last = None
         self.rebinding = None
         self.dialog = None
@@ -186,6 +190,7 @@ class App:
         self.k = root.winfo_fpixels("1i") / 96
         self._build()
         self.show_mechanic(self.s["mechanic"])
+        self.show_today("plan")
         threading.Thread(target=self.listen, daemon=True).start()
         if start_reader:
             pads.Reader(self.on_sample, lambda n: self.events.put(("pad", n))).start()
@@ -245,9 +250,10 @@ class App:
         top = tk.Frame(main, bg=BG)
         top.pack(fill="x")
         self.folders, self.tabs = {}, {}
-        for name in FOLDERS:
+        for name in ["Today"] + FOLDERS:
             b = self.button(top, name, lambda n=name: self.open_folder(n))
-            b.pack(side="left", padx=(0, px(6)))
+            b.config(padx=px(8))
+            b.pack(side="left", padx=(0, px(5)))
             self.folders[name] = b
         shelf = tk.Frame(main, bg=BG)
         shelf.pack(fill="x", pady=(px(8), 0))
@@ -255,10 +261,15 @@ class App:
             b = self.button(shelf, m["name"], lambda k=key: self.show_mechanic(k))
             b.config(padx=px(8), pady=px(4))
             self.tabs[key] = b
+        self.today_tabs = {}
+        for key, name in (("plan", "Plan"), ("progress", "Progress")):
+            b = self.button(shelf, name, lambda k=key: self.show_today(k))
+            b.config(padx=px(8), pady=px(4))
+            self.today_tabs[key] = b
         self.pad_label = self.label(top, "No controller", 9, DIM)
         self.pad_label.pack(side="right")
 
-        foot = tk.Frame(main, bg=BG)
+        foot = self.foot = tk.Frame(main, bg=BG)
         foot.pack(side="bottom", fill="x", pady=(px(10), 0))
         self.button(foot, "Buttons", self.open_bindings).pack(side="left")
         self.toggles = {}
@@ -338,18 +349,27 @@ class App:
 
     # --- content -------------------------------------------------------------
     def open_folder(self, name):
+        if name == "Today":
+            self.show_today("plan")
+            return
         inside = [k for k, m in MECHANICS.items() if m["folder"] == name]
         last = self.s["last_open"].get(name)
         self.show_mechanic(last if last in inside else inside[0])  # mechanics can move between folders
 
+    def paint_folders(self, folder):
+        for name, b in self.folders.items():
+            b.config(bg=TEXT if name == folder else PANEL, fg=BG if name == folder else TEXT)
+        for b in (*self.tabs.values(), *self.today_tabs.values()):
+            b.pack_forget()
+
     def show_mechanic(self, key):
+        self.today = None
+        self.following = False
         self.s["mechanic"] = key
         folder = MECHANICS[key]["folder"]
         self.s["last_open"][folder] = key
-        for name, b in self.folders.items():
-            b.config(bg=TEXT if name == folder else PANEL, fg=BG if name == folder else TEXT)
-        for b in self.tabs.values():
-            b.pack_forget()
+        self.paint_folders(folder)
+        self.trend_box.pack(side="bottom", fill="x", pady=(self.px(12), 0), after=self.foot)
         for k, m in MECHANICS.items():
             if m["folder"] == folder:
                 self.tabs[k].pack(side="left", padx=(0, self.px(6)))
@@ -368,6 +388,151 @@ class App:
         self.show_steps()
         self.show_summary()
         self.draw_trend()
+
+    # --- today: the plan and progress ----------------------------------------
+    def show_today(self, page):
+        """Nothing is graded here except what's graded in the background."""
+        self.today, self.following, self.last, self.view = page, False, None, None
+        self.paint_folders("Today")
+        for k, b in self.today_tabs.items():
+            b.config(bg=ACCENT if k == page else PANEL, fg="#0b1016" if k == page else TEXT)
+            b.pack(side="left", padx=(0, self.px(6)))
+        self.score.pack_forget()
+        self.sides.pack_forget()
+        self.trend_box.pack_forget()
+        self.send_guides()
+        self.draw_plan() if page == "plan" else self.draw_progress()
+
+    def todays_plan(self):
+        if not plan.usable(self.s["plan"], time.time()):
+            self.new_plan()
+        return self.s["plan"]
+
+    def new_plan(self, skip=()):
+        self.s["plan"] = plan.make(self.history, time.time(), skip)
+        for item in self.s["plan"]["items"]:
+            rows = self.history[item["mechanic"]][-plan.RECENT:]
+            item["fix"] = plan.fix_first([replay.rebuild(r, self.raw, self.s["dodge_deadzone"]) for r in rows])
+        self.save()
+
+    def another_plan(self):
+        self.new_plan([i["mechanic"] for i in self.s["plan"]["items"]])
+        self.show_today("plan")
+
+    def start_item(self, mechanic):
+        self.show_mechanic(mechanic)
+        self.following = True
+        self.draw_trend()
+
+    def draw_plan(self):
+        px, p = self.px, self.todays_plan()
+        self.clear_body()
+        self.body.columnconfigure(0, weight=1)
+        self.body.columnconfigure(1, weight=0)
+        following = plan.next_item(p, self.history)
+        self.headline.config(fg=TEXT, text=f"{len(p['items'])} things to practise today, {plan.TRIES} tries each."
+                             if following else "Done for today. Nice work.")
+        for i, item in enumerate(p["items"]):
+            m = item["mechanic"]
+            tries, clean = plan.done(p, item, self.history)
+            over = tries >= plan.TRIES
+            box = tk.Frame(self.body, bg=PANEL, padx=px(12), pady=px(9))
+            box.grid(row=i, column=0, columnspan=2, sticky="ew", pady=(0, px(8)))
+            box.columnconfigure(0, weight=1)
+            self.label(box, MECHANICS[m]["name"], 12, bold=True).grid(row=0, column=0, sticky="w")
+            self.label(box, "Done" if over else f"{tries} of {plan.TRIES}", 10,
+                       COLOR[GREAT] if over else DIM, True).grid(row=0, column=1, sticky="e")
+            bar = tk.Frame(box, bg=LINE, height=px(4))
+            bar.grid(row=1, column=0, columnspan=2, sticky="ew", pady=px(6))
+            if tries:
+                tk.Frame(bar, bg=COLOR[GREAT] if over else ACCENT).place(
+                    relwidth=min(1, tries / plan.TRIES), relheight=1)
+            goal = f" Go for {item['aim']} clean ones." if item["aim"] else ""
+            text = f"{clean} clean" + (f", you went for {item['aim']}." if item["aim"] else ".") if over else item["why"] + goal
+            self.label(box, text, 10, wraplength=px(440)).grid(row=2, column=0, sticky="w")
+            if item.get("fix") and not over:
+                name, often, tip = item["fix"]
+                self.label(box, f"Fix first: {name.lower()} (good {often} times). {tip}", 9, DIM,
+                           wraplength=px(440)).grid(row=3, column=0, sticky="w", pady=(px(3), 0))
+            go = self.button(box, "Again" if over else "Start", lambda k=m: self.start_item(k))
+            go.config(bg=ACCENT if item is following else LINE, fg="#0b1016" if item is following else TEXT)
+            go.grid(row=2, column=1, rowspan=2, sticky="e", padx=(px(10), 0))
+        end = tk.Frame(self.body, bg=BG)
+        end.grid(row=len(p["items"]), column=0, columnspan=2, sticky="ew")
+        self.button(end, "Another plan", self.another_plan).pack(side="left")
+        self.label(end, "It moves to the next one by itself.\nClean means 80 points or more.", 9, DIM).pack(
+            side="left", padx=px(12))
+
+    def draw_progress(self):
+        px = self.px
+        self.clear_body()
+        self.body.columnconfigure(0, weight=0)
+        self.body.columnconfigure(1, weight=1)
+        self.headline.config(fg=TEXT, text="Your average, from your first tries to now.")
+        rows = [(m, self.history[m]) for m in MECHANICS if self.history[m]]
+        for i, (m, tries) in enumerate(rows):
+            start, now = plan.progress(tries)
+            self.button(self.body, MECHANICS[m]["name"], lambda k=m: self.show_mechanic(k)).grid(
+                row=i, column=0, sticky="ew", pady=px(1))
+            self.body.grid_slaves(row=i, column=0)[0].config(anchor="w", pady=px(2), padx=px(8), font=(FONT, 9))
+            c = tk.Canvas(self.body, bg=BG, height=px(24), width=px(180), highlightthickness=0)
+            c.grid(row=i, column=1, sticky="ew", padx=px(10))
+            c.bind("<Configure>", lambda e, c=c, t=tries: self.draw_curve(c, t))
+            text = f"{now:.0f}" if start is None else f"{start:.0f} to {now:.0f}"
+            self.label(self.body, text, 10, bold=True).grid(row=i, column=2, sticky="e")
+            change = 0 if start is None else round(now) - round(start)
+            word, color = ("Few tries", DIM) if start is None else (
+                (f"Up {change}", COLOR[GREAT]) if change >= 5 else
+                (f"Down {-change}", COLOR[MISS]) if change <= -5 else ("Steady", DIM))
+            self.label(self.body, word, 9, color, width=9).grid(row=i, column=3, sticky="w", padx=(px(10), 0))
+        text = "Dotted line: a new day." if rows else "Your progress shows here once you've played."
+        self.label(self.body, text, 9, DIM).grid(row=len(rows), column=0, columnspan=4, sticky="w", pady=(px(8), 0))
+
+    def draw_curve(self, c, tries):
+        px, points = self.px, plan.curve(tries)
+        c.delete("all")
+        w, h = c.winfo_width(), c.winfo_height()
+        X = lambda i: px(3) + i * (w - px(6)) / max(1, len(points) - 1)
+        Y = lambda v: h - px(3) - v / 100 * (h - px(6))
+        c.create_line(0, Y(plan.CLEAN), w, Y(plan.CLEAN), fill="#24473a")
+        for i, (v, new_day) in enumerate(points):
+            if new_day:
+                c.create_line(X(i), 0, X(i), h, fill=DIM, dash=(2, 2))
+        if len(points) > 1:
+            c.create_line(*(n for i, (v, _) in enumerate(points) for n in (X(i), Y(v))), fill=ACCENT, width=px(2))
+        x, y = X(len(points) - 1), Y(points[-1][0])
+        c.create_oval(x - px(2), y - px(2), x + px(2), y + px(2), fill=ACCENT, outline="")
+
+    def plan_item(self):
+        """The plan's entry for the open mechanic, while working through the plan."""
+        if self.following and self.s["plan"]:
+            return next((i for i in self.s["plan"]["items"] if i["mechanic"] == self.s["mechanic"]), None)
+
+    def after_try(self):
+        """Moves on once there are enough tries, after a moment to read the last result."""
+        item = self.plan_item()
+        if item and self.moving_on is None and plan.done(self.s["plan"], item, self.history)[0] == plan.TRIES:
+            self.moving_on = self.root.after(5000, self.move_on, item)
+
+    def move_on(self, item):
+        self.moving_on = None
+        if self.plan_item() is not item:  # the player opened something else
+            return
+        if self.dialog:  # wait until the Buttons window is closed
+            self.moving_on = self.root.after(1000, self.move_on, item)
+            return
+        _, clean = plan.done(self.s["plan"], item, self.history)
+        after = plan.next_item(self.s["plan"], self.history)
+        said = f"{clean} clean out of {plan.TRIES}. "
+        if after:
+            name = MECHANICS[after["mechanic"]]["name"]
+            self.start_item(after["mechanic"])
+            said += f"Next: {name}."
+        else:
+            self.show_today("plan")
+            said += "That was the last one. Done for today."
+        if self.s["voice"]:
+            self.voice.say(said)
 
     def show_summary(self):
         """For things graded in the background: how the last 20 went, instead of just the latest."""
@@ -427,12 +592,13 @@ class App:
         self.clear_body()
         self.body.columnconfigure(0, weight=1)
         self.body.columnconfigure(1, weight=0)
+        size, gap = (9, 1) if len(r.checks) > 10 else (11, px(3))  # flip resets can have a long list
         for i, c in enumerate(r.checks):
-            self.label(self.body, c.name, 11).grid(row=i, column=0, sticky="w", pady=px(3))
+            self.label(self.body, c.name, size).grid(row=i, column=0, sticky="w", pady=gap)
             cell = tk.Frame(self.body, bg=BG)
             cell.grid(row=i, column=1, sticky="e")
-            self.label(cell, c.value, 11, bold=True).pack(side="left")
-            self.label(cell, WORD[c.grade], 10, COLOR[c.grade], True, width=6).pack(
+            self.label(cell, c.value, size, bold=True).pack(side="left")
+            self.label(cell, WORD[c.grade], min(size, 10), COLOR[c.grade], True, width=6).pack(
                 side="left", padx=(px(10), 0))
             self.label(self.body, c.target, 9, DIM).grid(row=i, column=2, sticky="w", padx=(px(4), 0))
         if r.attempt is None:
@@ -489,6 +655,8 @@ class App:
         return newest if self.view is None or self.view >= newest else self.view // 20 * 20
 
     def step(self, by):
+        if self.today:
+            return
         n = len(self.history[self.s["mechanic"]])
         if self.view is not None:
             self.open_try(self.view + by)
@@ -526,6 +694,10 @@ class App:
         if self.s["mechanic"] == "flipreset":
             got = sum(row["checks"]["Flip reset"][1] == GREAT for row in ten)
             text = f"Resets: {got} of last {len(ten)} touches"
+        item = self.plan_item()
+        if item:
+            tries, good = plan.done(self.s["plan"], item, self.history)
+            text = f"Today's plan: {tries} of {plan.TRIES}, {good} clean" + (f" (go for {item['aim']})" if item["aim"] else "")
         if self.view is not None:
             when = time.strftime("%d.%m. %H:%M", time.localtime(every[self.view]["time"]))
             text = f"Try {self.view + 1} of {len(every)}, {when}"
@@ -559,7 +731,7 @@ class App:
 
     def on_attempt(self, attempt):
         mechanic = self.s["mechanic"]
-        if MECHANICS[mechanic]["source"] != "controller":
+        if self.today or MECHANICS[mechanic]["source"] != "controller":
             return
         r = grade(mechanic, attempt, self.s["bindings"], self.s["dodge_deadzone"],
                   self.s["roll_side"])
@@ -573,11 +745,11 @@ class App:
     def send_guides(self):
         """Tells the plugin what to draw in the game for the open mechanic."""
         if self.plugin_address:
-            on, mechanic = self.s["ring"], self.s["mechanic"]
+            on, mechanic = self.s["ring"] and not self.today, self.s["mechanic"]
             # Plugins before 10 take any message they don't know as "hide the ring".
             texts = [ring_message(mechanic) if on else "ring off"]
             if self.plugin_v >= 9:
-                texts.append(list_message(mechanic))
+                texts.append("list " if self.today else list_message(mechanic))
             if self.plugin_v >= 10:
                 texts.append(guide_message(mechanic) if on else "guide off")
             try:
@@ -588,6 +760,8 @@ class App:
 
     def set_plugin(self, on):
         self.plugin_on = on
+        if self.today:
+            return
         m = MECHANICS[self.s["mechanic"]]
         if m["source"] != "controller" and self.last is None and self.view is None:
             if not (m.get("passive") and self.history[self.s["mechanic"]]):  # leave the summary up
@@ -609,6 +783,8 @@ class App:
             self.raw.append({"time": round(time.time()), "source": "plugin", "event": e})
             append(RAW, self.raw[-1])
         mechanic = self.s["mechanic"]
+        if self.today:
+            return
         if e["type"] == "flight" and MECHANICS[mechanic]["source"] == "flight" and not self.dialog:
             r = grade_flight(mechanic, e["points"])
             if r.counted:
@@ -635,12 +811,14 @@ class App:
     def on_frame(self, point):
         """One moment of play. Background mechanics count on every tab, the rest only on their own."""
         for mechanic, measured in self.watcher.feed(point):
-            is_open = mechanic == self.s["mechanic"]
+            is_open = mechanic == self.s["mechanic"] and not self.today
             if MECHANICS[mechanic].get("passive"):
                 self.save_result(grade_measured(mechanic, measured), measured)
                 if is_open and self.view is None:
                     self.show_summary()
                     self.draw_trend()
+                if is_open:
+                    self.after_try()
             elif is_open and not self.dialog:
                 self.record(grade_measured(mechanic, measured), measured)
 
@@ -665,6 +843,7 @@ class App:
         self.view = None
         level = self.show_score(r)
         self.draw_trend()
+        self.after_try()
         if self.s["sound"]:
             tone = {GREAT: 1040, OK: 660, MISS: 330}[level]
             threading.Thread(target=winsound.Beep, args=(tone, 110), daemon=True).start()

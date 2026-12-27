@@ -109,8 +109,15 @@ SETUP = {
 }
 
 
+# Carries are graded on 5-95 cm ahead and 40 to the side (watch.py). The ring turns thin a little
+# before that, while there's still time to catch the ball.
+CARRY_RING = "ring 50 15 80 30"
+
+
 def ring_message(mechanic):
     """Tells the plugin where to draw the green ring. Read by parseRing in plugin/ring.h."""
+    if mechanic == "carry":
+        return CARRY_RING
     if mechanic not in SETUP:
         return "ring off"
     (nearest, farthest), _, side, _ = SETUP[mechanic]

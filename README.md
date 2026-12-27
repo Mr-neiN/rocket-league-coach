@@ -14,6 +14,10 @@ tells you the one thing to fix next.
 Background mechanics are graded quietly while you practise anything else. Open their tab to
 see how your last 20 went. The others are graded only while their own tab is open.
 
+The coach opens on **Today**: three things to practise, 15 tries each. It picks what scores
+lowest, what's slipping and what you haven't done for a while, and moves on to the next by
+itself. **Progress** shows how your average has changed for every mechanic.
+
 Speedflips, half flips and fast aerials are graded from your controller alone. The
 others need the BakkesMod plugin in `plugin/`, because only the game knows where the
 car and ball are.
@@ -59,6 +63,9 @@ with it before you jump; it gets thicker when the ball is in the right place. If
 don't match, change it in the F6 console, for example `flipcoach_ring_size 100` (0 hides it).
 It also lists what a good shot needs on the left of the screen; `flipcoach_list 0` hides that.
 
+While the **Ball carrying** tab is open, the same ring shows where to keep the ball. It turns thin
+when the ball starts to creep away.
+
 Two more guides help while you're in the air:
 
 - **Flicks:** a bar shows how far you've turned, or how far your nose is down for a musty.
@@ -78,6 +85,7 @@ its source, and whether it was measured, taken from a guide or estimated.
 ```powershell
 python test_engine.py
 python test_watch.py
+python test_plan.py
 ```
 
 `build.ps1` also runs the plugin's own tests.

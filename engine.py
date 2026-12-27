@@ -563,6 +563,32 @@ def judge_timing(approach):
                  Check("Wheels facing ball", GREAT if ready >= 0.15 else OK, f"last {ready:.1f} s", "0.2 s or more", "", 0)]
 
 
+# What the player's own resets had in common 0.1 s before the touch, from 97 recorded touches.
+# A pattern rather than a rule, so it never costs points. See TARGETS.md.
+MEET_SPEED, BALL_DROP, CAR_LEVEL = (16, 36), (-14.5, 0), 5.5  # km/h
+
+
+def judge_approach(approach):
+    """(tip or None, checks) for how the car and ball were moving just before they met."""
+    near = min(approach, key=lambda p: abs(p[0] + 0.1), default=None)
+    if near is None or abs(near[0] + 0.1) > 0.05:
+        return None, []
+    closing, car, ball = (near[i] * 0.036 for i in (5, 6, 7))
+    word = lambda v, up, down: f"{up if v > 0 else down} {abs(v):.0f} km/h"
+    slow, fast = closing < MEET_SPEED[0], closing > MEET_SPEED[1]
+    met = BALL_DROP[0] <= ball <= BALL_DROP[1]
+    level = abs(car) <= CAR_LEVEL
+    tip = ("You were barely closing in. Keep moving into the ball." if slow else
+           "You met the ball too hard. Ease off just before the touch." if fast else
+           "The ball was still rising. Wait until it starts to drop." if ball > 0 else
+           "The ball was dropping fast. Meet it sooner, just after its peak." if not met else
+           "You were still climbing. Get up there a little sooner." if car > CAR_LEVEL else
+           "You were already falling. Take off a little later." if not level else None)
+    return tip, [Check("Closing in", OK if slow or fast else GREAT, f"{closing:.0f} km/h", "16-36 km/h", "", 0),
+                 Check("Ball", GREAT if met else OK, word(ball, "rising", "dropping"), "dropping gently", "", 0),
+                 Check("Your car", GREAT if level else OK, word(car, "climbing", "falling"), "about level", "", 0)]
+
+
 def grade_flipreset(e):
     """Grades a ball touch reported by the BakkesMod plugin, not controller input."""
     got, wheels, mask = e["got"], e["wheels"], e.get("mask", 0)
@@ -572,7 +598,11 @@ def grade_flipreset(e):
     else:
         tip = "No reset. Get at least three wheels on the ball together."
     timing, timing_checks = judge_timing(e.get("approach", []))
-    tip = timing or tip
+    motion, motion_checks = judge_approach(e.get("approach", []))
+    if timing:
+        tip = timing
+    elif motion:  # square on the ball already, so how you met it matters more than which wheel missed
+        tip = motion
     checks = [
         Check("Flip reset", GREAT if got else MISS, "yes" if got else "no", "yes", tip, 5),
         # Three is enough in real play, so a reset never loses points here.
@@ -583,7 +613,7 @@ def grade_flipreset(e):
         checks.append(Check("Missed wheels", OK if got else MISS, missed[1], "none", tip, 0))
     if "angle" in e:
         checks.append(Check("Angle at touch", INFO, f"{e['angle']:.0f}°", "0° = wheels square on", "", 0))
-    r = _score("flipreset", None, checks + timing_checks, None)
+    r = _score("flipreset", None, checks + timing_checks + motion_checks, None)
     return r._replace(headline="You got the reset. Now use the flip.") if got else r
 
 
@@ -632,9 +662,9 @@ MECHANICS = {
         "source": "reset",
         "name": "Flip reset",
         "steps": [
-            "Fast aerial to the ball, matching its speed.",
+            "Fast aerial so you meet the ball just after its peak, as it starts to drop.",
             "Air roll until your wheels face the ball.",
-            "Let go of boost just before you touch, so you meet it softly.",
+            "Keep closing in on the ball gently. Don't float and wait for it.",
             "Get your wheels flat on the ball. Three is enough.",
             "Stay close and level with the ball, then flip toward it.",
         ],
@@ -847,8 +877,8 @@ MECHANICS = {
         "name": "Ball carrying",
         "steps": [
             "Just play. Every carry of a second or more is graded quietly.",
-            "Let the ball settle over your hood.",
-            "If it creeps forward, speed up. If it creeps back, let off.",
+            "Let the ball settle over your hood, with its own ring on the green one.",
+            "If the green ring turns thin, act: speed up if the ball is ahead, let off if it's behind.",
             "If it drifts sideways, steer gently toward it.",
         ],
     },

@@ -174,17 +174,17 @@ def moment(t=0.8, at=(300, 0, 0), car=(0, 0, 0), ball=(0, 0, 0)):
     return [t, *at, *car, *ball]
 
 
-def approach(angle, ball_up=0):
+def approach(angle, ball_up=0, closing=400):
     """angle(t) for the last 1.2 s before the touch."""
-    return [[t / 40, angle(t / 40), 200, 0, 0, 400, 0, ball_up] for t in range(-47, 0)]
+    return [[t / 40, angle(t / 40), 200, 0, 0, closing, 0, ball_up] for t in range(-47, 0)]
 
 
 class Timing(unittest.TestCase):
-    def grade(self, angle, got=False, ball_up=0):
-        return grade_flipreset({"got": got, "wheels": 2, "mask": 3, "approach": approach(angle, ball_up)})
+    def grade(self, angle, got=False, ball_up=0, closing=400):
+        return grade_flipreset({"got": got, "wheels": 2, "mask": 3, "approach": approach(angle, ball_up, closing)})
 
     def test_on_time_leaves_the_wheel_advice(self):
-        r = self.grade(lambda t: max(5, -200 * (t + 0.4)))
+        r = self.grade(lambda t: max(5, -200 * (t + 0.4)), closing=550)
         self.assertEqual(by_name(r, "Turn timing").value, "on time")
         self.assertIn("back wheels missed", r.headline)
         self.assertEqual(by_name(r, "Wheels facing").grade, "great")
@@ -202,6 +202,23 @@ class Timing(unittest.TestCase):
 
     def test_stopped_short(self):
         self.assertIn("40° short", self.grade(lambda t: 40).headline)
+
+    def meet(self, closing=550, car=0, ball=-200, got=False):
+        a = [[t / 40, 5, 200, 0, 0, closing, car, ball] for t in range(-47, 0)]
+        return grade_flipreset({"got": got, "wheels": 2, "mask": 3, "approach": a})
+
+    def test_how_you_met_the_ball(self):
+        self.assertIn("back wheels missed", self.meet().headline)
+        for r, name, tip in ((self.meet(closing=300), "Closing in", "barely closing"),
+                             (self.meet(closing=1500), "Closing in", "too hard"),
+                             (self.meet(ball=300), "Ball", "still rising"),
+                             (self.meet(ball=-900), "Ball", "dropping fast"),
+                             (self.meet(car=400), "Your car", "still climbing"),
+                             (self.meet(car=-400), "Your car", "already falling")):
+            self.assertIn(tip, r.headline)
+            self.assertEqual([c.name for c in r.checks[-3:] if c.grade != "great"], [name])
+            self.assertEqual(r.score, self.meet().score)
+        self.assertEqual(self.meet(closing=300, got=True).score, 100)
 
     def test_never_costs_points_on_a_reset(self):
         r = self.grade(lambda t: 40, got=True)
@@ -340,6 +357,8 @@ class Flicks(unittest.TestCase):
     def test_ring_message(self):
         self.assertEqual(ring_message("musty"), "ring 89 78 100 20")  # plugin/test_detector.cpp reads this
         self.assertEqual(ring_message("halfflip"), "ring off")
+        ahead, near, far, side = map(int, ring_message("carry").split()[1:])
+        self.assertTrue(5 < near < ahead < far < 95 and side < 40)  # inside what's graded in watch.py
         self.assertEqual(guide_message("musty"), "guide turn 90 150 1")
         self.assertEqual(guide_message("flick180"), "guide turn 155 180 0")
         self.assertEqual((guide_message("flipreset"), guide_message("wavedash")), ("guide aim", "guide off"))
