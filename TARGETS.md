@@ -22,7 +22,7 @@ There are no official numbers for technique. The one official rule here is the f
 | Wavedash: flip to landing | under 120 ms | Estimate | |
 | Flip reset: wheels | 3 or more | Official, from patch 2.66 (read in news coverage) | [Strafe](https://www.strafe.com/news/read/rocket-league-patch-v2-66-visible-mmr-flip-reset-indicator-and-all-key-changes/) |
 | Flip reset: timing, chase and flip advice | | Simulated from RocketSim's gravity, flip, boost and turning speed; limits are estimates | RocketSim |
-| Flip reset: closing in, ball and car movement | 16-36 km/h, ball dropping under 15 km/h, car within 6 km/h of level | Own tries, 97 touches: 15 resets of 27 with all three, 0 of 12 with none. A pattern, not a rule, so it never costs points | |
+| Flip reset: closing in, ball and car movement | 16-36 km/h, ball dropping under 15 km/h, car within 6 km/h of level | Own tries, 97 touches: 15 resets of 25 with all three, 0 of 14 with none. A pattern, not a rule, so it never costs points | |
 | 45 flick: turn | 25-65 degrees | Guide says about 45 | [RL Reps](https://rlreps.net/course/flicks/45-degree-flick), [LearnRL](https://learnrl.com/mechanics/45-degree-flick) |
 | 45 flick: ball speed | 90 km/h or more | Guide | RL Reps |
 | 90 flick: turn | 70-110 degrees | Guide says about 90 | [LearnRL](https://learnrl.com/mechanics/90-degree-flick) |
