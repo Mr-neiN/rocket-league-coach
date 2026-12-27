@@ -5,6 +5,7 @@ import os
 import queue
 import socket
 import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
@@ -14,6 +15,7 @@ from pathlib import Path
 import pads
 import plan
 import replay
+import update
 from engine import (DEFAULT_BINDINGS, FOLDERS, GREAT, INFO, MECHANICS, MISS, OK, ROLL_SIDES, TARGETS, Tracker, _roll_dir, grade,
                     advise_follow, grade_flipreset)
 
@@ -42,7 +44,7 @@ FONT = "Segoe UI"
 def load_settings():
     s = {"bindings": dict(DEFAULT_BINDINGS), "mechanic": "speedflip", "sound": True,
          "voice": True, "on_top": True, "dodge_deadzone": 0.5, "roll_side": "left", "last_open": {}, "ring": True, "plan": None,
-         "auto_open": True}
+         "auto_open": True, "check_updates": True}
     try:
         saved = json.loads(SETTINGS.read_text("utf-8"))
         s["bindings"].update(saved.pop("bindings", {}))
@@ -67,14 +69,24 @@ def save_auto_open(on):
         pass  # BakkesMod isn't installed
 
 
-def already_open():
-    """True if another coach holds the plugin's port. Brings its window to the front."""
+def port_free():
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         try:
             sock.bind(("127.0.0.1", PLUGIN_PORT))
-            return False
+            return True
         except OSError:
-            pass
+            return False
+
+
+def already_open(wait=0):
+    """True if another coach holds the plugin's port. Brings its window to the front.
+
+    wait is how many seconds to give an old window that's closing to make room for this one."""
+    until = time.monotonic() + wait
+    while time.monotonic() < until and not port_free():
+        time.sleep(0.1)
+    if port_free():
+        return False
     user32 = ctypes.windll.user32
     user32.FindWindowW.restype = ctypes.c_void_p
     window = user32.FindWindowW(None, TITLE)
@@ -180,6 +192,12 @@ class App:
         self.plugin_old = False
         self.plugin_v = 0
         self.watcher = Watcher()
+        self.release = None      # a newer version, if GitHub has one
+        self.updating = False
+        self.restart = None      # what the next window should open, if this one closes to restart
+        self.checking = False
+        self.changes = update.Changes(HERE)
+        self.pressed_at = -99
         self.today = None        # "plan" or "progress" while the Today folder is open
         self.following = False   # working through the plan, moving on by itself
         self.moving_on = None
@@ -192,6 +210,10 @@ class App:
         self.show_mechanic(self.s["mechanic"])
         self.show_today("plan")
         threading.Thread(target=self.listen, daemon=True).start()
+        if update.is_checkout(HERE):
+            root.after(2000, self.look_for_changes)
+        elif self.s["check_updates"]:
+            self.look_for_update()
         if start_reader:
             pads.Reader(self.on_sample, lambda n: self.events.put(("pad", n))).start()
         self.tick()
@@ -266,6 +288,8 @@ class App:
             b = self.button(shelf, name, lambda k=key: self.show_today(k))
             b.config(padx=px(8), pady=px(4))
             self.today_tabs[key] = b
+        self.update_button = self.button(shelf, "", self.install_update)
+        self.update_button.config(padx=px(8), pady=px(4), bg=COLOR[GREAT], fg="#0b1016")
         self.pad_label = self.label(top, "No controller", 9, DIM)
         self.pad_label.pack(side="right")
 
@@ -359,7 +383,7 @@ class App:
     def paint_folders(self, folder):
         for name, b in self.folders.items():
             b.config(bg=TEXT if name == folder else PANEL, fg=BG if name == folder else TEXT)
-        for b in (*self.tabs.values(), *self.today_tabs.values()):
+        for b in (*self.tabs.values(), *self.today_tabs.values(), self.update_button):
             b.pack_forget()
 
     def show_mechanic(self, key):
@@ -397,11 +421,77 @@ class App:
         for k, b in self.today_tabs.items():
             b.config(bg=ACCENT if k == page else PANEL, fg="#0b1016" if k == page else TEXT)
             b.pack(side="left", padx=(0, self.px(6)))
+        self.show_update()
         self.score.pack_forget()
         self.sides.pack_forget()
         self.trend_box.pack_forget()
         self.send_guides()
         self.draw_plan() if page == "plan" else self.draw_progress()
+
+    # --- updates and restarts ------------------------------------------------
+    def look_for_update(self):
+        threading.Thread(target=lambda: self.events.put(("release", update.newer())), daemon=True).start()
+
+    def show_update(self):
+        if self.release and self.today:
+            text = "Updating" if self.updating else f"Update to {self.release['version']}"
+            self.update_button.config(text=text, state="disabled" if self.updating else "normal")
+            self.update_button.pack(side="right")
+
+    def install_update(self):
+        if self.updating:
+            return
+        self.updating = True
+        self.show_update()
+
+        def work():
+            try:
+                update.install(self.release, HERE)
+                self.events.put(("updated", None))
+            except update.UpdateError as e:
+                self.events.put(("updated", str(e)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_updated(self, problem):
+        self.updating = False
+        if not problem:
+            self.start_again()
+            return
+        self.show_update()
+        if self.today:
+            self.headline.config(text=f"Couldn't update. {problem}", fg=TEXT)
+
+    def look_for_changes(self):
+        """In a git checkout: restarts with the new code, once it loads and the player takes a break."""
+        if self.changes.settled() and not self.checking and self.resting():
+            self.checking = True
+            threading.Thread(target=lambda: self.events.put(("changed", update.works(HERE))), daemon=True).start()
+        self.root.after(2000, self.look_for_changes)
+
+    def resting(self):
+        return not self.dialog and self.moving_on is None and time.monotonic() - self.pressed_at > 8
+
+    def on_changed(self, loads):
+        self.checking = False
+        if not loads:
+            self.changes.forget()  # wait for the next change
+        elif self.resting():
+            self.start_again()
+
+    def start_again(self):
+        self.save()
+        self.restart = {"today": self.today, "following": self.following, "place": self.root.geometry()}
+        self.close()
+
+    def carry_on(self, state):
+        """Opens what the window before the restart had open."""
+        self.root.geometry(state["place"])
+        if state["today"]:
+            self.show_today(state["today"])
+        elif state["following"]:
+            self.start_item(self.s["mechanic"])
+        else:
+            self.show_mechanic(self.s["mechanic"])
 
     def todays_plan(self):
         if not plan.usable(self.s["plan"], time.time()):
@@ -715,6 +805,8 @@ class App:
     def tick(self):
         while not self.events.empty():
             kind, value = self.events.get()
+            if kind == "press":
+                self.pressed_at = time.monotonic()
             if kind == "pad":
                 self.pad_name = value
                 self.pad_label.config(text=value if value else "No controller",
@@ -725,6 +817,13 @@ class App:
                 self.on_attempt(value)
             elif kind == "plugin":
                 self.on_plugin(value)
+            elif kind == "release":
+                self.release = value
+                self.show_update()
+            elif kind in ("updated", "changed"):
+                (self.on_updated if kind == "updated" else self.on_changed)(value)
+                if self.restart:
+                    return  # the window is gone
         if self.plugin_on and time.monotonic() - self.plugin_seen > 5:
             self.set_plugin(False)
         self.root.after(15, self.tick)
@@ -890,7 +989,12 @@ class App:
         self.auto_button = self.button(d, "", self.toggle_auto_open)
         self.auto_button.config(width=16)
         self.auto_button.grid(row=8, column=1, padx=px(10), pady=(px(12), 0))
-        self.button(d, "Done", self.close_bindings).grid(row=9, column=0, sticky="w", pady=(px(12), 0))
+        self.update_toggle = self.button(d, "", self.toggle_check_updates)
+        self.update_toggle.config(width=16)
+        if not update.is_checkout(HERE):
+            self.label(d, "Check for updates", 11).grid(row=9, column=0, sticky="w", pady=px(4))
+            self.update_toggle.grid(row=9, column=1, padx=px(10), pady=px(4))
+        self.button(d, "Done", self.close_bindings).grid(row=10, column=0, sticky="w", pady=(px(12), 0))
         self.paint_bindings()
 
     def toggle_auto_open(self):
@@ -899,7 +1003,15 @@ class App:
         self.paint_bindings()
         self.save()
 
+    def toggle_check_updates(self):
+        self.s["check_updates"] = not self.s["check_updates"]
+        if self.s["check_updates"]:
+            self.look_for_update()
+        self.paint_bindings()
+        self.save()
+
     def paint_bindings(self):
+        self.update_toggle.config(text="On" if self.s["check_updates"] else "Off")
         self.auto_button.config(text="On" if self.s["auto_open"] else "Off")
         for key, b in self.bind_buttons.items():
             waiting = key == self.rebinding
@@ -930,7 +1042,10 @@ class App:
 
 
 def main():
-    if already_open():
+    if "--check" in sys.argv:  # update.works() asks whether this version loads
+        return
+    before = json.loads(sys.argv[2]) if sys.argv[1:2] == ["--restarted"] else None
+    if already_open(wait=10 if before else 0):
         return
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
@@ -939,7 +1054,11 @@ def main():
     root = tk.Tk()
     app = App(root)
     save_auto_open(app.s["auto_open"])
+    if before:
+        app.carry_on(before)
     root.mainloop()
+    if app.restart:
+        subprocess.Popen([sys.executable, str(HERE / "coach.pyw"), "--restarted", json.dumps(app.restart)], cwd=HERE)
 
 
 if __name__ == "__main__":

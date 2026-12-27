@@ -32,6 +32,12 @@ it and double-click `coach.pyw`.
 It reads DualSense, DualShock 4 and Xbox controllers, and only listens: it never sends
 input to the game. Use the **Buttons** button if your controls differ from the defaults.
 
+When it opens, the coach asks GitHub whether there's a newer release, and nothing else is sent.
+If there is one, an **Update** button shows on **Today**. It only installs when you click it, keeps
+your tries and settings, and puts the old version in `previous`. To stop it asking, turn off
+**Check for updates** under **Buttons**. A git checkout never downloads updates; it restarts by
+itself when its files change.
+
 Your tries are saved next to the app in `history.jsonl` and `raw.jsonl`. Git ignores them.
 
 ## The plugin
@@ -86,6 +92,7 @@ its source, and whether it was measured, taken from a guide or estimated.
 python test_engine.py
 python test_watch.py
 python test_plan.py
+python test_update.py
 ```
 
 `build.ps1` also runs the plugin's own tests.

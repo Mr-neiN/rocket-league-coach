@@ -6,7 +6,7 @@ Result. Only the measurements are saved, so old tries can be regraded. Distances
 """
 import math
 
-from engine import GREAT, INFO, MISS, OK, Check, _on_target, _over, _score, _under
+from engine import GREAT, INFO, MISS, OK, Check, _in_goal, _on_target, _over, _score, _under
 from flights import KMH, _axes
 
 GRAVITY = 650
@@ -383,7 +383,7 @@ def grade_powershot(m):
 
 
 class DoubleTap:
-    """Your touch, off the backboard, then a second touch in the air."""
+    """Your touch, off the backboard, then a second touch in the air. Then it waits to see if it goes in."""
 
     def __init__(self):
         self.bounce = None
@@ -400,12 +400,11 @@ class DoubleTap:
                 self.bounce, self.nearest, self.flying = p.t, p, False
             return None
         if self.tapped is not None:
-            if p.t - self.tapped < 0.1:
-                return None
-            m = {"hit": True, "wait": round(self.tapped - self.bounce, 2),
-                 "goal": _on_target(_ball(p), _spin(p)) and p.by * self.nearest.by > 0 and p.uy * p.by > 0}
-            self.__init__()
-            return m
+            since, side = p.t - self.tapped, math.copysign(1, self.nearest.by)
+            if since > 0.15 and _touched(p, q):  # a third touch: judge the second by where it was going
+                return self.finish(q)
+            gone = since > 0.3 and p.by * side < 4000 and p.uy * side < 0
+            return self.finish(p) if _in_goal(_ball(p)) or gone or since > 3 else None
         up = p.wheels == 0 and p.cz > 150
         self.flying |= up
         if _distance(p) < _distance(self.nearest):
@@ -422,6 +421,18 @@ class DoubleTap:
         height = n.bz - n.cz
         return {"hit": False, "gap": round(_distance(n)),
                 "where": "low" if height > 150 else "high" if height < -150 else "far"}
+
+    def finish(self, p):
+        side = math.copysign(1, self.nearest.by)
+        goal = p.by * side > 0 and (_in_goal(_ball(p)) or p.uy * side > 0 and _on_target(_ball(p), _spin(p)))
+        m = {"hit": True, "wait": round(self.tapped - self.bounce, 2), "goal": goal,
+             "ended": [round(v) for v in _ball(p)]}
+        self.__init__()
+        return m
+
+    def stop(self, p):
+        """The ball was reset, as after a goal. p is the last moment before that."""
+        return self.finish(p) if self.tapped is not None else None
 
 
 def grade_doubletap(m):
@@ -566,6 +577,7 @@ class Watcher:
 
     def __init__(self):
         self.prev = None
+        self.watching = {}
 
     def feed(self, p):
         if _on_ball(p):
@@ -574,8 +586,9 @@ class Watcher:
         # A pause, a reset ball or a new spot makes everything before it meaningless.
         if (q is None or not 0 < p.t - q.t < 0.25 or math.dist(_car(p), _car(q)) > 400
                 or math.dist(_ball(p), _ball(q)) > 1000):
+            last = [(name, d.stop(q)) for name, d in self.watching.items() if hasattr(d, "stop")]
             self.watching = {name: kind() for name, (kind, _) in KINDS.items()}
-            return []
+            return [(name, m) for name, m in last if m]
         found = [(name, d.feed(p, q)) for name, d in self.watching.items()]
         return [(name, m) for name, m in found if m]
 

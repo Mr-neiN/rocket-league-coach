@@ -8,3 +8,6 @@ plugin/build/
 plugin/BakkesModSDK/
 __pycache__/
 *.pyc
+
+# The version before the last update
+previous/

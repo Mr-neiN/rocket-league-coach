@@ -306,8 +306,15 @@ def _direction(ahead, right):
     return DIRECTIONS[round(math.degrees(math.atan2(right, ahead)) / 45) % 8]
 
 
+def _in_goal(pos):
+    """Is the ball's centre past a goal line? It can only get there through the goal."""
+    return abs(pos[1]) > 5120
+
+
 def _on_target(pos, vel):
-    """Would the ball reach either goal in the air, ignoring bounces and drag?"""
+    """Is the ball in a goal, or would it reach one in the air, ignoring bounces and drag?"""
+    if _in_goal(pos):
+        return True
     if abs(vel[1]) < 100:
         return False
     t = (math.copysign(5120, vel[1]) - pos[1]) / vel[1]

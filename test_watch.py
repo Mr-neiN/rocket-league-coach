@@ -274,6 +274,16 @@ def backboard(second=True, low=0, away=False):
     return film(5 if not second else 2, frame)
 
 
+def tap_in(path, spin):
+    """Like backboard(), but the ball follows path(seconds since the second touch at 1.2 s)."""
+    pts = [p._replace(cy=p.cy + max(0, p.t - 0.7) * 1100) for p in backboard(second=False) if p.t < 1.2]
+    for i in range(210):
+        t = 1.2 + (i + 1) / 60
+        x, y, z = path(i / 60)
+        pts.append(moment(t, (0, 4700 if i < 3 else 4300, 850), (0, 0, 0), yaw=90, ball=(x, y, z), spin=spin))
+    return pts
+
+
 class DoubleTapTests(unittest.TestCase):
     def test_scored(self):
         [m] = only("doubletap", backboard())
@@ -283,6 +293,29 @@ class DoubleTapTests(unittest.TestCase):
 
     def test_second_touch_away_from_goal(self):
         [m] = only("doubletap", backboard(away=True))
+        self.assertFalse(m["goal"])
+
+    def test_quick_tap_is_over_the_line_at_once(self):
+        [m] = only("doubletap", tap_in(lambda s: (0, min(5120 + 700, 4850 + 3000 * s), 500), (0, 3000, 0)))
+        self.assertTrue(m["goal"])
+
+    def test_goal_that_resets_the_ball(self):
+        pts = [p for p in backboard() if p.t < 1.75]  # still short of the line, then the ball is gone
+        self.assertLess(pts[-1].by, 5120)
+        again = [p._replace(t=p.t + 2, bx=0, by=0, bz=93, ux=0, uy=0, uz=0) for p in pts[:5]]
+        [m] = only("doubletap", pts + again)
+        self.assertTrue(m["goal"])
+
+    def test_in_off_the_crossbar_or_the_floor(self):
+        """It looks too high at first, then drops in."""
+        path = lambda s: (0, 4850 + 600 * min(s, 0.2), 900) if s < 0.2 else (0, 4970 + 500 * (s - 0.2), 900 - 1200 * (s - 0.2))
+        [m] = only("doubletap", tap_in(path, (0, 600, 300)))
+        self.assertTrue(m["goal"])
+
+    def test_really_wide(self):
+        [m] = only("doubletap", tap_in(lambda s: (1500 * s, min(5029, 4850 + 300 * s), max(93, 1000 - 300 * s)), (1500, 100, -300)))
+        self.assertFalse(m["goal"])
+        [m] = only("doubletap", tap_in(lambda s: (0, 4850 - 1500 * s, 900), (0, -1500, 0)))
         self.assertFalse(m["goal"])
 
     def test_missed_below(self):
